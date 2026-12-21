@@ -644,6 +644,7 @@
 .inktrace-heatmap-day-metrics > span { white-space: nowrap; }
 
 .inktrace-heatmap-note-list {
+  --inktrace-note-link: color-mix(in srgb, var(--inktrace-heat-4, var(--link-color)) 76%, var(--text-normal));
   flex: 1 1 100%;
   display: flex;
   flex-wrap: wrap;
@@ -665,7 +666,7 @@
   border: 0;
   background: transparent;
   box-shadow: none;
-  color: var(--link-color);
+  color: var(--inktrace-note-link);
   font: inherit;
   text-align: start;
   text-decoration: underline;
@@ -673,8 +674,9 @@
   cursor: pointer;
 }
 
-.inktrace-heatmap-note-list button.inktrace-heatmap-note:hover {
-  color: var(--link-color-hover);
+.inktrace-heatmap-note-list button.inktrace-heatmap-note:is(:hover, :focus-visible) {
+  color: color-mix(in srgb, var(--inktrace-note-link) 74%, var(--text-normal));
+  text-decoration-thickness: 2px;
 }
 
 .inktrace-stat-card {
@@ -1025,10 +1027,21 @@
 
 .inktrace-gantt-hover > div:nth-child(3) { text-align: center; }
 .inktrace-gantt-hover > div:last-child { text-align: right; }
+.inktrace-gantt-legend-hover { grid-template-columns: minmax(0, 1fr); }
+.inktrace-gantt-legend-hover > div:last-child { text-align: start; }
 .inktrace-gantt-hover-label { color: var(--text-muted); }
 .inktrace-gantt-hover-note {
   grid-column: 1 / -1;
   font-weight: var(--font-semibold);
+}
+
+.inktrace-visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .inktrace-gantt-entry button {
@@ -1255,6 +1268,21 @@
 .inktrace-modal .modal-content {
   overflow: auto;
 }
+
+.inktrace-initialization-target {
+  margin-bottom: 6px;
+  font-weight: var(--font-semibold);
+  overflow-wrap: anywhere;
+}
+
+.inktrace-initialization-fields {
+  max-block-size: min(52vh, 520px);
+  margin-top: 12px;
+  overflow: auto;
+}
+
+.inktrace-initialization-fields .setting-item-info { min-inline-size: 0; overflow-wrap: anywhere; }
+.inktrace-initialization-fields select { max-inline-size: min(38vw, 240px); }
 
 .inktrace-empty {
   margin-top: 24px;

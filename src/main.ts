@@ -1,4 +1,4 @@
-import { Plugin, PluginSettingTab, Setting, ItemView, Modal, FuzzySuggestModal, Platform, Notice, MarkdownView, TFile, TFolder, setIcon, moment, parseYaml, stringifyYaml, getAllTags } from 'obsidian';
+import { Plugin, PluginSettingTab, Setting, ItemView, Modal, FuzzySuggestModal, Platform, Notice, MarkdownView, TFile, TFolder, setIcon, moment, parseYaml, stringifyYaml, getAllTags, getFrontMatterInfo } from 'obsidian';
 import type { App, CachedMetadata, TextAreaComponent, TAbstractFile, WorkspaceLeaf } from 'obsidian';
 import type {
   ExtraProperty, Frontmatter, HeatmapActivity, HeatmapDay, InternalMetadataCache, InternalPluginRegistry,
@@ -9,6 +9,8 @@ import {
   normalizePropertyDate, parseStoredDate
 } from './dates';
 import { createHeatmapBars } from './heatmap-bars';
+import { PropertyInitializationModal } from './property-initialization';
+import type { PropertyMapping } from './property-initialization';
 
 const VIEW_TYPE_INKTRACE = 'inktrace-timeline-view';
 const LEGACY_PROPERTIES = {
@@ -23,8 +25,19 @@ const WRITING_PROPERTIES = Object.values(LEGACY_PROPERTIES);
 const DEFAULT_EXTRA_PROPERTIES: ExtraProperty[] = [{ name: 'tags', value: [] }, { name: 'aliases', value: [] }];
 const DEFAULT_PROPERTY_ORDER = ['date created', 'date modified', 'tags', 'aliases', 'date completed', 'writing time', 'writing sessions', 'writing status'];
 const DATE_PROPERTIES = ['date created', 'date modified', 'date completed'];
+const INITIALIZATION_RULES = new Map<string, readonly [string, string]>([
+  ['date created', ['创建时间', '读取初始化前的文件系统创建时间。']],
+  ['date modified', ['修改时间', '读取初始化前的文件系统修改时间。']],
+  ['date completed', ['完成时间', '留空。']],
+  ['tags', ['标签', '使用已配置的默认标签，通常为空列表。']],
+  ['aliases', ['别名', '使用已配置的默认别名，通常为空列表。']],
+  ['writing time', ['写作时长', '使用 InkTrace 记录的累计时长。']],
+  ['writing sessions', ['写作区段数', '使用 InkTrace 记录的区段数。']],
+  ['writing status', ['写作状态', '留空。']]
+] as const);
 const DAY_MS = 86400000;
 const BEIJING_OFFSET_MS = 8 * 3600000;
+let ganttLabelSequence = 0;
 const TIMELINE_THEMES = {
   system: '跟随 Obsidian',
   'native-purple': '原生紫',
@@ -87,7 +100,7 @@ type HeatmapCalendar = {
 };
 type HeatmapCell = HTMLButtonElement | SVGGElement;
 type BulkInitializationReport = { initialized: number; skipped: number; movedTags: number; failed: { path: string; error: string }[]; remaining: number };
-type PropertyWriteOptions = { updateSummary?: boolean; markComplete?: boolean; moveTags?: boolean };
+type PropertyWriteOptions = { updateSummary?: boolean; markComplete?: boolean; moveTags?: boolean; mapping?: PropertyMapping };
 
 function stripFrontmatter(content: string) {
   return String(content || '').replace(/\r\n/g, '\n')
@@ -118,6 +131,17 @@ function formatTotalTime(seconds: number) {
 
 function hasProperty(properties: object, name: string) {
   return Object.prototype.hasOwnProperty.call(properties, name);
+}
+
+function isEmptyProperty(value: unknown) {
+  return value == null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && !value.length);
+}
+
+function readPropertyList(value: unknown, tags: boolean) {
+  if (isEmptyProperty(value)) return [];
+  const values = typeof value === 'string' ? (tags ? value.split(/[,\s]+/) : [value]) : value;
+  if (!Array.isArray(values) || !values.every((entry): entry is string => typeof entry === 'string')) return null;
+  return values.map((entry) => tags ? entry.trim().replace(/^#/, '') : entry.trim()).filter(Boolean);
 }
 
 function parsePropertyDefault(text: string): unknown {
@@ -411,7 +435,7 @@ class InkTraceTimeline {
   unmount() {
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
-    this.ganttHover?.remove();
+    this.hideGanttHover();
     this.heatmapPanel = null;
     this.plugin.timelineViews.delete(this);
     delete this.host.dataset.inktraceTheme;
@@ -421,7 +445,7 @@ class InkTraceTimeline {
   render() {
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
-    this.ganttHover?.remove();
+    this.hideGanttHover();
     if (this.notePath && this.plugin.isExcluded(this.notePath)) this.notePath = null;
     const days = this.plugin.settings.timelineDays;
     const previousScroll = this.host.scrollTop;
@@ -819,9 +843,19 @@ class InkTraceTimeline {
     const timeLabel = heading.createSpan({ cls: 'inktrace-gantt-timezone' });
     timeLabel.createSpan({ text: '北京时间' });
     timeLabel.createSpan({ cls: 'inktrace-gantt-date-range', text: ` · ${formatDateTime(rangeStart).slice(5, 10)} 至 ${formatDateTime(rangeEnd).slice(5, 10)}` });
-    const legend = container.createDiv({ cls: 'inktrace-gantt-legend', attr: { role: 'group', 'aria-label': '笔记颜色图例' } });
+    const legendLabel = heading.createSpan({
+      cls: 'inktrace-visually-hidden',
+      text: '笔记颜色图例',
+      attr: { id: `inktrace-gantt-legend-label-${++ganttLabelSequence}` }
+    });
+    const legend = container.createDiv({ cls: 'inktrace-gantt-legend', attr: { role: 'group', 'aria-labelledby': legendLabel.id } });
+    const label = heading.createSpan({
+      cls: 'inktrace-visually-hidden',
+      text: '写作区段甘特图',
+      attr: { id: `inktrace-gantt-label-${++ganttLabelSequence}` }
+    });
     const scroll = container.createDiv({
-      cls: 'inktrace-gantt-scroll', attr: { tabindex: '0', role: 'region', 'aria-label': '写作区段甘特图' }
+      cls: 'inktrace-gantt-scroll', attr: { tabindex: '0', role: 'region', 'aria-labelledby': label.id }
     });
     const chart = scroll.createDiv({ cls: 'inktrace-gantt' });
     const axis = chart.createDiv({ cls: 'inktrace-gantt-axis' });
@@ -831,30 +865,7 @@ class InkTraceTimeline {
     const markers: SnapshotMarkers = new Map();
     const entries: { entry: HTMLDivElement; left: number; width: number }[] = [];
     const minimumBarWidth = 5;
-    const hideHover = () => { this.ganttHover?.remove(); this.ganttHover = null; };
-    const showHover = (entry: HTMLElement, session: WritingSession) => {
-      hideHover();
-      const tooltip = this.ganttHover = this.host.ownerDocument.body.createDiv({
-        cls: 'inktrace-gantt-hover', attr: { role: 'tooltip', 'data-inktrace-theme': this.plugin.settings.timelineTheme }
-      });
-      tooltip.createDiv({ cls: 'inktrace-gantt-hover-note', text: noteName(session.filePath) });
-      for (const [label, value] of [
-        ['开始', formatDateTime(session.start)],
-        ['写作时长', formatSessionDuration(session)],
-        ['停止', formatDateTime(session.lastActivityAt || session.start)]
-      ]) {
-        const cell = tooltip.createDiv();
-        cell.createSpan({ cls: 'inktrace-gantt-hover-label', text: label });
-        cell.createSpan({ text: value });
-      }
-      const bounds = scroll.getBoundingClientRect();
-      const bar = entry.getBoundingClientRect();
-      const left = Math.max(8, bounds.left);
-      const right = Math.min(window.innerWidth - 8, bounds.right);
-      tooltip.style.width = `${Math.min(Math.max(340, bar.width), Math.max(0, right - left))}px`;
-      tooltip.style.left = `${Math.max(left, Math.min(right - tooltip.offsetWidth, (bar.left + bar.right - tooltip.offsetWidth) / 2))}px`;
-      tooltip.style.top = `${bar.top >= tooltip.offsetHeight + 12 ? bar.top - tooltip.offsetHeight - 8 : bar.bottom + 8}px`;
-    };
+    const hideHover = () => this.hideGanttHover();
     const ordered = [...sessions].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
     for (const session of ordered) {
       const end = Date.parse(session.lastActivityAt || session.start);
@@ -869,17 +880,40 @@ class InkTraceTimeline {
       entry.style.width = `max(${minimumBarWidth}px, ${width}%)`;
       this.setSessionColor(entry, session.filePath);
       const note = entry.createEl('button', { cls: 'inktrace-gantt-note', text: noteName(session.filePath) });
-      note.title = session.filePath;
       const showNote = () => { this.notePath = session.filePath; this.render(); };
       note.addEventListener('click', showNote);
-      const marker = entry.createEl('button', {
-        cls: 'inktrace-gantt-snapshot', attr: { 'aria-label': `查看写作区段与文件快照 · ${noteName(session.filePath)}` }
-      });
+      const marker = entry.createEl('button', { cls: 'inktrace-gantt-snapshot' });
       setIcon(marker, 'history');
-      marker.addEventListener('click', () => this.plugin.openSnapshot(session, showNote));
-      entry.addEventListener('mouseenter', () => showHover(entry, session));
+      marker.querySelector('svg')?.setAttribute('aria-hidden', 'true');
+      marker.createSpan({
+        cls: 'inktrace-visually-hidden', text: `查看写作区段与文件快照 · ${noteName(session.filePath)}`
+      });
+      let restoringMarkerFocus = false;
+      marker.addEventListener('click', () => {
+        restoringMarkerFocus = marker.ownerDocument.activeElement === marker;
+        hideHover();
+        this.plugin.openSnapshot(session, showNote);
+      });
+      const showHover = () => this.showGanttHover(entry, scroll, (tooltip) => {
+        tooltip.createDiv({ cls: 'inktrace-gantt-hover-note', text: noteName(session.filePath) });
+        for (const [label, value] of [
+          ['开始', formatDateTime(session.start)],
+          ['写作时长', formatSessionDuration(session)],
+          ['停止', formatDateTime(session.lastActivityAt || session.start)]
+        ]) {
+          const cell = tooltip.createDiv();
+          cell.createSpan({ cls: 'inktrace-gantt-hover-label', text: label });
+          cell.createSpan({ text: value });
+        }
+      }, 340);
+      entry.addEventListener('mouseenter', showHover);
       entry.addEventListener('mouseleave', hideHover);
-      entry.addEventListener('focusin', () => showHover(entry, session));
+      entry.addEventListener('focusin', (event) => {
+        // Obsidian restores the history button's focus when the dialog closes.
+        const restored = restoringMarkerFocus && event.target === marker;
+        restoringMarkerFocus = false;
+        if (!restored && (event.target as HTMLElement).matches(':focus-visible')) showHover();
+      });
       entry.addEventListener('focusout', (event) => {
         if (!entry.contains(event.relatedTarget as Node | null)) hideHover();
       });
@@ -1007,6 +1041,31 @@ class InkTraceTimeline {
     element.style.setProperty('--inktrace-session-color', this.sessionColors.get(path) || 'var(--interactive-accent)');
   }
 
+  hideGanttHover() {
+    this.ganttHover?.remove();
+    this.ganttHover = null;
+  }
+
+  showGanttHover(anchor: HTMLElement, boundary: HTMLElement, render: (tooltip: HTMLDivElement) => void, width?: number) {
+    if (this.plugin.snapshotModal) return;
+    this.hideGanttHover();
+    const document = anchor.ownerDocument;
+    const tooltip = this.ganttHover = document.body.createDiv({
+      cls: 'inktrace-gantt-hover', attr: { role: 'tooltip', 'data-inktrace-theme': this.plugin.settings.timelineTheme }
+    });
+    const bounds = boundary.getBoundingClientRect();
+    const target = anchor.getBoundingClientRect();
+    const left = Math.max(8, bounds.left);
+    const right = Math.min(document.documentElement.clientWidth - 8, bounds.right);
+    tooltip.style.maxWidth = `${Math.max(0, right - left)}px`;
+    if (width) tooltip.style.width = `${Math.max(width, target.width)}px`;
+    render(tooltip);
+    tooltip.style.left = `${Math.max(left, Math.min(right - tooltip.offsetWidth, (target.left + target.right - tooltip.offsetWidth) / 2))}px`;
+    const above = target.top - tooltip.offsetHeight - 8;
+    const below = Math.min(target.bottom + 8, document.documentElement.clientHeight - tooltip.offsetHeight - 8);
+    tooltip.style.top = `${above >= 8 ? above : Math.max(8, below)}px`;
+  }
+
   renderGanttLegend(legend: HTMLElement, plot: HTMLElement, markers: SnapshotMarkers) {
     if (!markers.size) { legend.remove(); return; }
     const paths = [...markers.keys()];
@@ -1021,16 +1080,31 @@ class InkTraceTimeline {
     const list = legend.createDiv({ cls: 'inktrace-gantt-legend-list' });
     for (const path of paths) {
       const name = noteName(path);
-      const item = list.createEl('button', {
-        cls: 'inktrace-gantt-legend-item', attr: { title: path, 'aria-label': `查看笔记写作区段 · ${path}` }
-      });
+      const item = list.createEl('button', { cls: 'inktrace-gantt-legend-item' });
       this.setSessionColor(item, path);
       item.createSpan({ cls: 'inktrace-gantt-legend-swatch', attr: { 'aria-hidden': 'true' } });
-      item.createSpan({ cls: 'inktrace-gantt-legend-name', text: (nameCounts.get(name) ?? 0) > 1 ? path.replace(/\.md$/i, '') : name });
-      item.addEventListener('mouseenter', () => highlight(path));
-      item.addEventListener('mouseleave', () => highlight(null));
-      item.addEventListener('focus', () => highlight(path));
-      item.addEventListener('blur', () => highlight(null));
+      item.createSpan({
+        cls: 'inktrace-gantt-legend-name',
+        text: (nameCounts.get(name) ?? 0) > 1 ? path.replace(/\.md$/i, '') : name,
+        attr: { 'aria-hidden': 'true' }
+      });
+      item.createSpan({ cls: 'inktrace-visually-hidden', text: `查看笔记写作区段 · ${path}` });
+      const show = () => {
+        highlight(path);
+        this.showGanttHover(item, legend, (tooltip) => {
+          tooltip.classList.add('inktrace-gantt-legend-hover');
+          tooltip.createDiv({ cls: 'inktrace-gantt-hover-note', text: path });
+          tooltip.createDiv({ cls: 'inktrace-gantt-hover-label', text: '点击查看写作区段' });
+        });
+      };
+      const hide = () => {
+        highlight(null);
+        this.hideGanttHover();
+      };
+      item.addEventListener('mouseenter', show);
+      item.addEventListener('mouseleave', hide);
+      item.addEventListener('focus', show);
+      item.addEventListener('blur', hide);
       item.addEventListener('click', () => { this.notePath = path; this.render(); });
     }
     legend.createDiv({ cls: 'inktrace-gantt-legend-hint', text: '淡色 无快照 · 鲜色 有快照' });
@@ -1115,7 +1189,9 @@ class InkTraceTimeline {
       for (const { session, button } of entries) {
         const hasSnapshot = snapshots && this.plugin.matchSnapshots(session, snapshots).length > 0;
         button.toggleClass('has-snapshot', !!hasSnapshot);
-        button.title = hasSnapshot ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照';
+        if (button.matches('button')) {
+          button.title = hasSnapshot ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照';
+        }
       }
     }
   }
@@ -1581,6 +1657,7 @@ export default class InkTracePlugin extends Plugin {
   declare statusText?: HTMLSpanElement;
   declare snapshotModal?: InkTraceSnapshotModal | null;
   declare timelineModal?: InkTraceModal | null;
+  declare initializationModal?: PropertyInitializationModal | null;
 
   async onload() {
     const stored: StoredData = await this.loadData() || {};
@@ -1778,6 +1855,7 @@ export default class InkTracePlugin extends Plugin {
 
   async onunload() {
     this.unloading = true;
+    this.initializationModal?.close();
     this.snapshotModal?.close();
     this.timelineModal?.close();
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_INKTRACE);
@@ -1879,13 +1957,107 @@ export default class InkTracePlugin extends Plugin {
     return operation;
   }
 
+  getMappedProperty(name: string, source: unknown, target: unknown): unknown {
+    if (isEmptyProperty(source)) return undefined;
+    if (name === 'tags' || name === 'aliases') {
+      const tags = name === 'tags';
+      const incoming = readPropertyList(source, tags);
+      const existing = readPropertyList(target, tags);
+      if (!incoming?.length || !existing) return undefined;
+      const unique = new Map<string, string>();
+      for (const entry of [...existing, ...incoming]) {
+        const key = tags ? entry.toLowerCase() : entry;
+        if (!unique.has(key)) unique.set(key, entry);
+      }
+      return [...unique.values()];
+    }
+    if (!isEmptyProperty(target)) return undefined;
+    if (DATE_PROPERTIES.includes(name)) {
+      const date = parseStoredDate(source, this.settings);
+      return date ? formatPropertyDate(date, this.settings) : undefined;
+    }
+    if (name === 'writing sessions') {
+      const count = typeof source === 'string' ? Number(source) : source;
+      return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+    }
+    if (name === 'writing time') {
+      if (typeof source === 'number') return Number.isFinite(source) && source >= 0 ? formatTotalTime(source) : undefined;
+      return typeof source === 'string' && /^\d+:[0-5]\d:[0-5]\d$/.test(source.trim()) ? source.trim() : undefined;
+    }
+    if (name === 'writing status') return typeof source === 'string' ? source.trim() : undefined;
+    return source;
+  }
+
+  confirmPropertyInitialization(files: TFile[], file?: TFile): Promise<PropertyMapping | null> {
+    if (this.initializationModal || this.unloading || !files.length) return Promise.resolve(null);
+    const notes: Frontmatter[] = files.map((item) => this.app.metadataCache.getFileCache(item)?.frontmatter ?? {});
+    if (file) {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view?.file === file && view.editor) {
+        const info = getFrontMatterInfo(view.editor.getValue());
+        const properties: unknown = info.exists ? parseYaml(info.frontmatter) : {};
+        if (properties != null && (typeof properties !== 'object' || Array.isArray(properties))) {
+          throw new Error('笔记 YAML 不是属性映射。');
+        }
+        notes[0] = (properties ?? {}) as Frontmatter;
+      }
+    }
+    const sourceNames = new Set<string>();
+    for (const properties of notes) {
+      for (const name of Object.keys(properties)) if (name.trim()) sourceNames.add(name);
+    }
+    const sources = [...sourceNames].sort((a, b) => a.localeCompare(b));
+    const names = [...new Set([...this.getPropertyOrder(), 'tags', 'aliases'])];
+    const fields = names.map((name) => {
+      const [label, defaultRule] = INITIALIZATION_RULES.get(name) ??
+        [name, '使用 InkTrace 设置中的默认值。'];
+      const usesList = name === 'tags' || name === 'aliases';
+      const rule = usesList && !this.settings.extraProperties.some((property) => property.name === name)
+        ? '未配置默认值，保留原有状态。' : defaultRule;
+      return {
+        name,
+        label,
+        rule,
+        describeSource: (source: string) => {
+          if (file) {
+            const properties = notes[0];
+            const target = hasProperty(properties, name) ? properties[name] : undefined;
+            if (!isEmptyProperty(target) && (!source || !usesList)) return '将保留现有目标值。';
+            if (!source) return '当前目标字段缺失或为空。';
+            if (!hasProperty(properties, source) || isEmptyProperty(properties[source])) return '所选源字段为空。';
+            if (this.getMappedProperty(name, properties[source], target) === undefined) return '所选字段的值无法用于此属性。';
+            return usesList ? '将合并所选源字段。' : '将读取所选源字段。';
+          }
+          if (!source) {
+            return '';
+          }
+          const available = notes.filter((properties) => hasProperty(properties, source) &&
+            this.getMappedProperty(name, properties[source], hasProperty(properties, name) ? properties[name] : undefined) !== undefined).length;
+          return `所选源字段可用于 ${available} / ${notes.length} 篇笔记。`;
+        }
+      };
+    });
+    return new Promise((resolve) => {
+      this.initializationModal = new PropertyInitializationModal(
+        this.app, file ? file.path : `对 ${files.length} 篇未排除的笔记应用同一套对应关系`,
+        fields, sources, this.settings.moveInlineTags, (selection) => {
+          this.initializationModal = null;
+          resolve(selection);
+        }
+      );
+      this.initializationModal.open();
+    });
+  }
+
   async initializeNoteProperties(file: TFile, notify = true) {
     if (this.isExcluded(file.path)) {
       if (notify) new Notice(`已跳过排除的笔记：${file.basename}`);
       return;
     }
     try {
-      const moved = await this.queuePropertyWrite(file, { moveTags: notify && this.settings.moveInlineTags });
+      const mapping = notify ? await this.confirmPropertyInitialization([file], file) : undefined;
+      if (mapping === null || this.unloading) return;
+      const moved = await this.queuePropertyWrite(file, { moveTags: notify && this.settings.moveInlineTags, mapping });
       if (notify) new Notice(`已初始化属性：${file.basename}${moved ? `，迁移 ${moved} 个正文标签` : ''}`);
     } catch (error) {
       if (notify) new Notice(`属性初始化失败：${file.basename}。${error instanceof Error ? error.message : String(error)}`);
@@ -1898,6 +2070,14 @@ export default class InkTracePlugin extends Plugin {
       return this.bulkInitialization;
     }
     const files = this.app.vault.getMarkdownFiles();
+    const eligible = files.filter((file) => !this.isExcluded(file.path));
+    if (!eligible.length) {
+      new Notice('没有可初始化的笔记。');
+      return;
+    }
+    const mapping = await this.confirmPropertyInitialization(eligible);
+    if (mapping === null || this.unloading) return;
+    const approved = new Set(eligible);
     const report: BulkInitializationReport = { initialized: 0, skipped: 0, movedTags: 0, failed: [], remaining: 0 };
     const progress = new Notice(`正在初始化笔记 0/${files.length}`, 0);
     const operation = (async () => {
@@ -1906,11 +2086,11 @@ export default class InkTracePlugin extends Plugin {
           report.remaining = files.length - index;
           break;
         }
-        if (this.isExcluded(file.path)) {
+        if (!approved.has(file) || this.isExcluded(file.path)) {
           report.skipped++;
         } else {
           try {
-            report.movedTags += await this.queuePropertyWrite(file, { moveTags: this.settings.moveInlineTags });
+            report.movedTags += await this.queuePropertyWrite(file, { moveTags: this.settings.moveInlineTags, mapping });
             report.initialized++;
           } catch (error) {
             if (this.isExcluded(file.path)) report.skipped++;
@@ -1934,7 +2114,7 @@ export default class InkTracePlugin extends Plugin {
     }
   }
 
-  async updateNoteProperties(file: TFile, { updateSummary = false, markComplete = false, moveTags = false }: PropertyWriteOptions = {}) {
+  async updateNoteProperties(file: TFile, { updateSummary = false, markComplete = false, moveTags = false, mapping }: PropertyWriteOptions = {}) {
     const path = file.path;
     if (this.isExcluded(path)) throw new Error('此笔记已被排除。');
     const stat = await this.app.vault.adapter.stat(path);
@@ -1951,17 +2131,28 @@ export default class InkTracePlugin extends Plugin {
       'writing sessions': sessions.length,
       'writing status': null
     };
-    const update = (properties: Frontmatter) => {
+    const update = (properties: Frontmatter, original?: Frontmatter) => {
       if (this.isExcluded(file.path)) throw new Error('此笔记已被排除。');
+      if (mapping?.size) {
+        const sources = original ?? { ...properties };
+        for (const [target, source] of mapping) {
+          if (!hasProperty(sources, source)) continue;
+          const value = this.getMappedProperty(target, sources[source], hasProperty(properties, target) ? properties[target] : undefined);
+          if (value !== undefined) Object.defineProperty(properties, target, { value, enumerable: true, configurable: true, writable: true });
+        }
+      }
       migratePropertyNames(properties);
       this.normalizeDates(properties);
       for (const [name, value] of Object.entries(defaults)) {
-        if (!hasProperty(properties, name) || (value !== null && (properties[name] === null || properties[name] === ''))) {
+        if (!hasProperty(properties, name) || (value !== null &&
+          (mapping ? isEmptyProperty(properties[name]) : properties[name] === null || properties[name] === ''))) {
           properties[name] = value;
         }
       }
       for (const { name, value } of this.settings.extraProperties) {
-        if (!hasProperty(properties, name)) properties[name] = JSON.parse(JSON.stringify(value));
+        if (!hasProperty(properties, name) || (mapping && isEmptyProperty(properties[name]))) {
+          Object.defineProperty(properties, name, { value: JSON.parse(JSON.stringify(value)), enumerable: true, configurable: true, writable: true });
+        }
       }
       if (updateSummary && last) {
         properties['date modified'] = formatPropertyDate(last.lastActivityAt, this.settings);
@@ -2000,7 +2191,7 @@ export default class InkTracePlugin extends Plugin {
     throw new Error('无法确认当前正文的标签位置，请保存笔记后重试。');
   }
 
-  async moveInlineTagsToProperties(file: TFile, updateProperties: (properties: Frontmatter) => void) {
+  async moveInlineTagsToProperties(file: TFile, updateProperties: (properties: Frontmatter, original?: Frontmatter) => void) {
     const views = this.app.workspace.getLeavesOfType('markdown').map((leaf) => leaf.view)
       .filter((view): view is MarkdownView => view instanceof MarkdownView && view.file === file && Boolean(view.editor));
     for (const view of views) await view.save?.();
@@ -2040,8 +2231,9 @@ export default class InkTracePlugin extends Plugin {
         seen.add(name.toLowerCase());
       }
     }
+    const original = { ...properties };
     properties.tags = combined;
-    updateProperties(properties);
+    updateProperties(properties, original);
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
     const yaml = stringifyYaml(properties).trimEnd().replace(/\r?\n/g, eol);
     const bom = source.startsWith('\uFEFF') ? '\uFEFF' : '';

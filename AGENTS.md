@@ -10,6 +10,7 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 - `src/main.ts` — 追踪逻辑、frontmatter 汇总、命令、设置和时间线视图
 - `src/dates.ts` — 北京时间格式化、旧日期解析和日期属性规范化
 - `src/heatmap-bars.ts` — 立体日历的投影、柱体和月份刻度
+- `src/property-initialization.ts` — 单篇和批量初始化的属性对应确认页
 - `src/types.ts` — 写作区段、热力图和 Obsidian 内部接口类型
 - `esbuild.config.mjs` — 打包插件并收集安装文件，输出到 `dist/`
 - `styles.css` — 状态栏、中央弹窗及共用的时间线容器样式
@@ -28,6 +29,7 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 - 立体柱面透明度按样式独立保存，斜纹默认 60%，实色默认 15%。透明度仅作用于柱面填色
 - 完整写作区段历史存储在插件 `data.json`，笔记 frontmatter 只保存汇总属性
 - frontmatter 使用方案 A 属性名（`date created`、`date modified`、`date completed`、`writing time`、`writing sessions`、`writing status`），三个日期属性的北京时间格式由 `dateFormat`、`dateWeekdayLanguage` 控制。初始化转换日期格式时保留原时间点，额外属性和排列顺序由 `extraProperties`、`propertyOrder` 设置控制，统一经 `queuePropertyWrite` 串行写入。属性说明见 `README.md`
+- 单篇和批量初始化命令通过确认页选择本次 YAML 字段对应关系。已有目标值优先保留，标签和别名合并去重，缺失、空白或不适用的来源继续使用默认规则
 - 正文标签迁移仅在手动初始化时按 `moveInlineTags` 设置执行，使用 Obsidian 当前文本的标签解析位置并验证原文，通过 `vault.process` 一次性写入 YAML 和正文；插件内部迁移不计入写作时间
 - 缺失的创建和修改日期使用写入前 `vault.adapter.stat` 返回的文件系统时间；属性初始化、追踪、属性写入、待完成列表和写作时间线遵守 `excludedFiles`、`excludedFolders` 路径规则（每行一个相对路径），排除不删除既有写作记录。仓库概况和热力图分别通过 `includeExcludedInVaultSummary`、`includeExcludedInHeatmap` 控制排除路径是否参与统计，默认均开启
 - 排除路径的逐项热力图显示设置通过 `heatmapExcludedFiles` 和 `heatmapExcludedFolders` 保存未勾选的文件和文件夹。已有的热力图专用文件规则统一显示在「排除文件」列表，恢复勾选即可取消该规则。文件夹规则适用于仍在排除列表中的文件夹及其后代。关闭 `includeExcludedInHeatmap` 会隐藏全部排除路径。每日详情中的原笔记通过 Obsidian 新标签页打开
