@@ -45,7 +45,13 @@ InkTrace 是一个本地优先的 Obsidian 写作活动追踪插件。它监听 
 
 ## 安装
 
-将以下三个安装文件复制到 vault 的 `.obsidian/plugins/inktrace/`。从源码安装时，先按下方步骤构建，再从 `dist/` 复制。
+### 通过 BRAT 安装
+
+在 Obsidian 中启用 BRAT，从命令面板运行「Add a beta plugin for testing」，输入仓库 `lhbacxc/InkTrace`，选择 `1.0.0` 或最新版本。BRAT 会从 GitHub Release 下载并安装插件。
+
+### 手动安装
+
+从 [GitHub Releases](https://github.com/lhbacxc/InkTrace/releases) 或仓库的 [`dist/`](dist/) 下载以下三个文件，复制到 vault 的 `.obsidian/plugins/inktrace/`。
 
 ```text
 manifest.json

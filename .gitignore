@@ -5,7 +5,10 @@
 
 # 本地依赖、构建和编辑器文件
 node_modules/
-/dist/
+/dist/*
+!/dist/main.js
+!/dist/manifest.json
+!/dist/styles.css
 .vscode/
 .idea/
 .DS_Store
