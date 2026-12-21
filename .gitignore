@@ -1,0 +1,13 @@
+# Obsidian 本地数据和测试仓库
+/data.json
+.obsidian/
+/test-vault/
+
+# 本地依赖、构建和编辑器文件
+node_modules/
+/dist/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

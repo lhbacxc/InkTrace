@@ -1,0 +1,2220 @@
+const { Plugin, PluginSettingTab, Setting, ItemView, Modal, FuzzySuggestModal, Platform, Notice, MarkdownView, TFile, TFolder, setIcon, moment, parseYaml, stringifyYaml, getAllTags } = require('obsidian');
+
+const VIEW_TYPE_INKTRACE = 'inktrace-timeline-view';
+const LEGACY_PROPERTIES = {
+  writing_started_at: 'date created',
+  writing_last_active_at: 'date modified',
+  writing_completed_at: 'date completed',
+  writing_total_seconds: 'writing time',
+  writing_session_count: 'writing sessions',
+  writing_status: 'writing status'
+};
+const WRITING_PROPERTIES = Object.values(LEGACY_PROPERTIES);
+const DEFAULT_EXTRA_PROPERTIES = [{ name: 'tags', value: [] }, { name: 'aliases', value: [] }];
+const DEFAULT_PROPERTY_ORDER = ['date created', 'date modified', 'tags', 'aliases', 'date completed', 'writing time', 'writing sessions', 'writing status'];
+const DATE_PROPERTIES = ['date created', 'date modified', 'date completed'];
+const DEFAULT_DATE_FORMAT = 'YYYY-MM-DD dddd HH:mm:ss';
+const DAY_MS = 86400000;
+const BEIJING_OFFSET_MS = 8 * 3600000;
+const TIMELINE_THEMES = {
+  system: '跟随 Obsidian',
+  'native-purple': '原生紫',
+  linear: '线性极简',
+  forest: '林间绿',
+  paper: '纸本日记',
+  sea: '海盐蓝',
+  amber: '琥珀夜',
+  deepsea: '深海仪表',
+  contrast: '黑白高对比',
+  twilight: '暮紫星夜'
+};
+const DEFAULT_SETTINGS = {
+  idleTimeoutMinutes: 5,
+  trackingEnabled: true,
+  writeFrontmatter: true,
+  timelineDays: 90,
+  excludedFolders: '',
+  excludedFiles: '',
+  includeExcludedInVaultSummary: true,
+  includeExcludedInHeatmap: true,
+  showIdleProgress: true,
+  showStatusCountdown: true,
+  statusCountdownStyle: 'progress',
+  timelinePlacement: 'sidebar',
+  timelineTheme: 'system',
+  extraProperties: DEFAULT_EXTRA_PROPERTIES,
+  propertyOrder: DEFAULT_PROPERTY_ORDER,
+  dateFormat: DEFAULT_DATE_FORMAT,
+  dateWeekdayLanguage: 'en',
+  previousDateFormats: [],
+  moveInlineTags: true
+};
+
+function beijingDateTime(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`;
+}
+
+function formatPropertyDate(value, settings) {
+  return moment(value).utcOffset(480).locale(settings.dateWeekdayLanguage).format(settings.dateFormat);
+}
+
+function parsePropertyDate(value, format, locale) {
+  const hasOffset = /Z/.test(format.replace(/\[[^\]]*\]/g, ''));
+  return hasOffset ? moment.parseZone(value, format, locale, true).utcOffset(480)
+    : moment.utc(value, format, locale, true).utcOffset(480, true);
+}
+
+function parseStoredDate(value, settings, previousFormat) {
+  if (value == null || value === '') return null;
+  if (value instanceof Date || typeof value === 'number') {
+    const date = moment(value).utcOffset(480);
+    return date.isValid() ? date : null;
+  }
+  if (typeof value !== 'string') return null;
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) && moment.parseZone(value, moment.ISO_8601, true);
+  if (zoned && zoned.isValid()) return zoned.utcOffset(480);
+  const formats = [...new Set([previousFormat, settings.dateFormat, DEFAULT_DATE_FORMAT,
+    'YYYY-MM-DD HH:mm:ss', 'YYYY-MM-DD dddd HH:mm', 'YYYY-MM-DD HH:mm', 'YYYY-MM-DD dddd',
+    'YYYY-MM-DD', ...settings.previousDateFormats].filter(Boolean))];
+  for (const format of formats) {
+    for (const locale of [settings.dateWeekdayLanguage, 'en', 'zh-cn']) {
+      const date = parsePropertyDate(value, format, locale);
+      if (date.isValid()) return date;
+    }
+  }
+  const iso = moment.utc(value, moment.ISO_8601, true);
+  return iso.isValid() ? iso.utcOffset(480, true) : null;
+}
+
+function normalizePropertyDate(value, settings, previousFormat) {
+  const date = parseStoredDate(value, settings, previousFormat);
+  return date ? formatPropertyDate(date, settings) : value;
+}
+
+function isValidDateFormat(format, locale) {
+  return ['2023-04-05T01:02:03Z', '2026-12-20T13:26:58Z'].every((value) => {
+    const sample = moment.utc(value).utcOffset(480, true).locale(locale);
+    const parsed = parsePropertyDate(sample.format(format), format, locale);
+    return parsed.isValid() && parsed.valueOf() === sample.valueOf();
+  });
+}
+
+function stripFrontmatter(content) {
+  return String(content || '').replace(/\r\n/g, '\n')
+    .replace(/^\uFEFF?---[ \t]*\n(?:[\s\S]*?\n)?---[ \t]*(?:\n|$)/, '')
+    .replace(/^\n+|\n+$/g, '');
+}
+
+function formatDuration(seconds) {
+  const totalSeconds = Math.round(seconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const remainder = totalSeconds % 60;
+  return [hours && `${hours} 小时`, minutes && `${minutes} 分钟`,
+    (remainder || !totalSeconds) && `${remainder} 秒`].filter(Boolean).join(' ');
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '—';
+  return beijingDateTime(iso);
+}
+
+function formatSessionDuration(session) {
+  if (session.activeSeconds === 0 && session.editCount === 1) return '瞬时编辑';
+  if (session.activeSeconds < 1) return '< 1 秒';
+  return formatDuration(session.activeSeconds);
+}
+
+function formatTotalTime(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
+    .map((part) => String(part).padStart(2, '0')).join(':');
+}
+
+function hasProperty(properties, name) {
+  return Object.prototype.hasOwnProperty.call(properties, name);
+}
+
+function parsePropertyDefault(text) {
+  if (!text.trim()) return null;
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+function migratePropertyNames(properties) {
+  for (const [oldName, newName] of Object.entries(LEGACY_PROPERTIES)) {
+    if (!hasProperty(properties, oldName)) continue;
+    if (!hasProperty(properties, newName) || properties[newName] === null || properties[newName] === '') {
+      let value = properties[oldName];
+      if (newName === 'writing time' && typeof value === 'number') value = formatTotalTime(value);
+      properties[newName] = value;
+    }
+    delete properties[oldName];
+  }
+}
+
+function formatCountdown(milliseconds) {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+function isMarkdownFile(file) {
+  return file instanceof TFile && file.extension.toLowerCase() === 'md';
+}
+
+function noteName(path) {
+  return path.split('/').pop().replace(/\.md$/i, '');
+}
+
+function isNoteCompleted(properties) {
+  return properties?.['writing status'] === 'done' || properties?.writing_status === 'done' || properties?.status === 'done';
+}
+
+function normalizeExcludedPath(path) {
+  const normalized = String(path).trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+  return Platform.isWin ? normalized.toLowerCase() : normalized;
+}
+
+function excludedPathList(value) {
+  return String(value || '').split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
+}
+
+class InkTracePathPicker extends FuzzySuggestModal {
+  constructor(app, items, onSelect) {
+    super(app);
+    this.items = items;
+    this.onSelect = onSelect;
+    this.setPlaceholder('搜索仓库中的路径');
+  }
+
+  getItems() { return this.items; }
+  getItemText(item) { return item.path; }
+  onChooseItem(item) { this.onSelect(item.path); }
+}
+
+function renderSnapshotDiff(parent, previous, current) {
+  const before = previous.replace(/\r\n/g, '\n').split('\n');
+  const after = current.replace(/\r\n/g, '\n').split('\n');
+  const append = (line, change = '') => parent.createDiv({
+    cls: change ? `inktrace-diff-${change}` : '',
+    text: `${change === 'added' ? '+' : change === 'removed' ? '−' : ' '} ${line}`
+  });
+  let start = 0;
+  while (start < before.length && before[start] === after[start]) start++;
+  if (start === before.length && start === after.length) {
+    parent.createDiv({ text: '与上一份快照相比，内容无变化。' });
+    return;
+  }
+  let oldEnd = before.length;
+  let newEnd = after.length;
+  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  const oldLines = before.slice(start, oldEnd);
+  const newLines = after.slice(start, newEnd);
+  for (const line of before.slice(0, start)) append(line);
+  // Bound the line comparison cost for large notes.
+  if ((oldLines.length + 1) * (newLines.length + 1) <= 500000) {
+    const columns = newLines.length + 1;
+    const lengths = new Uint32Array((oldLines.length + 1) * columns);
+    for (let i = oldLines.length - 1; i >= 0; i--) {
+      for (let j = newLines.length - 1; j >= 0; j--) {
+        const index = i * columns + j;
+        lengths[index] = oldLines[i] === newLines[j] ? 1 + lengths[index + columns + 1]
+          : Math.max(lengths[index + columns], lengths[index + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < oldLines.length || j < newLines.length) {
+      const index = i * columns + j;
+      if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
+        append(oldLines[i++]);
+        j++;
+      } else if (i < oldLines.length && (j === newLines.length || lengths[index + columns] >= lengths[index + 1])) {
+        append(oldLines[i++], 'removed');
+      } else {
+        append(newLines[j++], 'added');
+      }
+    }
+  } else {
+    for (const line of oldLines) append(line, 'removed');
+    for (const line of newLines) append(line, 'added');
+  }
+  for (const line of before.slice(oldEnd)) append(line);
+}
+
+class InkTraceSnapshotModal extends Modal {
+  constructor(plugin, session, showNote) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.session = session;
+    this.showNote = showNote;
+    this.modalEl.addClass('inktrace-modal');
+    this.modalEl.dataset.inktraceTheme = plugin.settings.timelineTheme;
+    this.setTitle(noteName(session.filePath));
+  }
+
+  async onOpen() {
+    const { session, contentEl } = this;
+    contentEl.createEl('p', { text: `${formatDateTime(session.start)} 至 ${formatDateTime(session.lastActivityAt || session.start)} · ${formatSessionDuration(session)} · ${session.editCount} 次编辑` });
+    if (this.showNote) {
+      const button = contentEl.createEl('button', { text: '查看此笔记的全部写作区段' });
+      button.addEventListener('click', () => { this.close(); this.showNote(); });
+    }
+    const status = contentEl.createEl('p', { text: '正在读取文件恢复快照…' });
+    try {
+      const history = (await this.plugin.readSnapshots(session.filePath)).sort((a, b) => a.ts - b.ts);
+      if (this.plugin.snapshotModal !== this) return;
+      const snapshots = this.plugin.matchSnapshots(session, history);
+      if (!snapshots.length) {
+        status.textContent = '该区段没有可用快照。';
+        return;
+      }
+      const controls = contentEl.createDiv({ cls: 'inktrace-snapshot-controls' });
+      const select = controls.createEl('select', { attr: { 'aria-label': '快照时间' } });
+      const label = controls.createEl('label');
+      const showDiff = label.createEl('input', { type: 'checkbox' });
+      showDiff.checked = true;
+      label.createSpan({ text: '显示差异' });
+      const lastEdit = Date.parse(session.lastActivityAt || session.start);
+      for (const [index, snapshot] of snapshots.entries()) {
+        select.createEl('option', {
+          value: String(index), text: formatDateTime(snapshot.ts) + (snapshot.ts > lastEdit ? ' · 区段后保存' : '')
+        });
+      }
+      const preview = contentEl.createDiv({ cls: 'inktrace-snapshot' });
+      const renderPreview = () => {
+        const snapshot = snapshots[Number(select.value)];
+        const previous = history[history.indexOf(snapshot) - 1];
+        preview.empty();
+        if (showDiff.checked && previous) {
+          status.textContent = `对比上一份快照 · ${formatDateTime(previous.ts)}`;
+          renderSnapshotDiff(preview, previous.data, snapshot.data);
+        } else {
+          status.textContent = showDiff.checked ? '这是最早保留的快照，以下为原文。' : 'Obsidian 文件恢复 · 快照原文';
+          preview.textContent = snapshot.data;
+        }
+      };
+      select.addEventListener('change', renderPreview);
+      showDiff.addEventListener('change', renderPreview);
+      renderPreview();
+    } catch {
+      status.textContent = '文件恢复快照当前不可读取。请检查核心插件「文件恢复」是否已启用。';
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    this.plugin.snapshotModal = null;
+  }
+}
+
+class InkTraceView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+  }
+
+  getViewType() {
+    return VIEW_TYPE_INKTRACE;
+  }
+
+  getDisplayText() {
+    return 'InkTrace 时间线';
+  }
+
+  getIcon() {
+    return 'clock-3';
+  }
+
+  async onOpen() {
+    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path) => this.plugin.openFile(path));
+    this.timeline.mount();
+  }
+
+  async onClose() {
+    this.timeline?.unmount();
+  }
+}
+
+class InkTraceModal extends Modal {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.containerEl.addClass('inktrace-modal-container');
+    this.modalEl.addClass('inktrace-modal');
+    this.modalEl.dataset.inktraceTheme = plugin.settings.timelineTheme;
+    this.setTitle('InkTrace 时间线');
+  }
+
+  onOpen() {
+    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path) => {
+      this.close();
+      return this.plugin.openFile(path);
+    }, false);
+    this.timeline.mount();
+  }
+
+  onClose() {
+    this.timeline?.unmount();
+    if (this.plugin.timelineModal === this) this.plugin.timelineModal = null;
+  }
+}
+
+class InkTraceTimeline {
+  constructor(host, plugin, openFile, showTitle = true) {
+    this.host = host;
+    this.plugin = plugin;
+    this.openFile = openFile;
+    this.showTitle = showTitle;
+    this.ganttScrolls = new Map();
+    this.heatmapScrolls = new Map();
+    this.overviewScroll = 0;
+  }
+
+  mount() {
+    this.plugin.timelineViews.add(this);
+    this.applyTheme();
+    this.render();
+  }
+
+  applyTheme() {
+    const theme = this.plugin.settings.timelineTheme;
+    this.host.dataset.inktraceTheme = theme;
+    if (this.ganttHover) this.ganttHover.dataset.inktraceTheme = theme;
+  }
+
+  unmount() {
+    this.ganttResize?.disconnect();
+    this.heatmapResize?.disconnect();
+    this.ganttHover?.remove();
+    this.heatmapPanel = null;
+    this.plugin.timelineViews.delete(this);
+    delete this.host.dataset.inktraceTheme;
+    this.host.empty();
+  }
+
+  render() {
+    this.ganttResize?.disconnect();
+    this.heatmapResize?.disconnect();
+    this.ganttHover?.remove();
+    if (this.notePath && this.plugin.isExcluded(this.notePath)) this.notePath = null;
+    const days = this.plugin.settings.timelineDays;
+    const previousScroll = this.host.scrollTop;
+    const samePage = this.renderedNotePath === this.notePath;
+    if (!this.renderedNotePath && this.host.firstElementChild) {
+      this.overviewScroll = previousScroll;
+      const gantt = this.host.querySelector('.inktrace-gantt-scroll');
+      const heatmap = this.host.querySelector('.inktrace-heatmap-scroll');
+      for (const [scroll, positions, key] of [[gantt, this.ganttScrolls, this.renderedDays], [heatmap, this.heatmapScrolls, this.renderedHeatmapPeriod]]) {
+        if (!scroll?.clientWidth) continue;
+        const max = scroll.scrollWidth - scroll.clientWidth;
+        if (scroll === heatmap && Math.abs(max - this.heatmapMeasuredMax) > 1) continue;
+        if (max <= 1) positions.delete(key);
+        else positions.set(key, scroll.scrollLeft >= max - 2 ? 'end' : scroll.scrollLeft);
+      }
+    }
+    const scrollPosition = this.ganttScrolls.get(days);
+    const heatmapScroll = this.heatmapScrolls.get(this.heatmapPeriod || 'recent');
+    this.renderedDays = days;
+    this.renderedNotePath = this.notePath;
+    const revision = this.revision = (this.revision || 0) + 1;
+    this.liveRows = [];
+    this.sessionColors = this.buildSessionColors();
+    this.host.empty();
+    this.host.addClass('inktrace-layout');
+    const container = this.host.createDiv({ cls: `inktrace-view${this.notePath ? '' : ' inktrace-overview'}` });
+
+    const header = container.createDiv({ cls: 'inktrace-header' });
+    if (this.showTitle) header.createEl('h2', { text: this.notePath ? 'InkTrace' : '写作总览' });
+
+    const actions = header.createDiv({ cls: 'inktrace-actions' });
+    const refreshButton = actions.createEl('button', { text: '刷新' });
+    refreshButton.addEventListener('click', () => {
+      this.plugin.snapshotTimes.clear();
+      this.plugin.refreshViews();
+    });
+    const exportButton = actions.createEl('button', { text: '导出 JSON' });
+    exportButton.addEventListener('click', () => this.plugin.exportData());
+
+    if (this.notePath) {
+      const back = container.createEl('button', { text: '← 返回时间总览' });
+      back.addEventListener('click', () => { this.notePath = null; this.render(); });
+      const noteHeading = container.createDiv({ cls: 'inktrace-detail-heading' });
+      noteHeading.createEl('h3', { text: noteName(this.notePath) });
+      const open = noteHeading.createEl('button', { text: '打开原笔记' });
+      open.addEventListener('click', () => this.openFile(this.notePath));
+      this.renderChronology(container, this.plugin.data.sessions.filter((session) => session.filePath === this.notePath), revision);
+      this.host.scrollTop = samePage ? previousScroll : 0;
+      return;
+    }
+
+    const tabButton = actions.createEl('button', { attr: { 'aria-label': '在新标签页打开', title: '在新标签页打开' } });
+    setIcon(tabButton, 'external-link');
+    tabButton.addEventListener('click', () => this.plugin.openTimelineTab(this));
+    this.renderHeatmap(container, heatmapScroll);
+    this.renderVaultSummary(container);
+    this.renderLivePanel(container);
+    this.renderPendingNotes(container);
+
+    const timeline = container.createDiv({ cls: 'inktrace-timeline-panel' });
+    const timelineHeader = timeline.createDiv({ cls: 'inktrace-timeline-heading' });
+    timelineHeader.createEl('h3', { text: '写作时间线' });
+    const toolbar = timelineHeader.createDiv({ cls: 'inktrace-toolbar' });
+    toolbar.createSpan({ text: '显示最近' });
+    const control = toolbar.createSpan({ cls: 'inktrace-range-control' });
+    const select = control.createEl('select', { attr: { 'aria-label': '显示最近的时间范围' } });
+    setIcon(control.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    [1, 7, 30, 90, 365].forEach((days) => {
+      const option = select.createEl('option', { text: `${days} 天`, value: String(days) });
+      option.selected = this.plugin.settings.timelineDays === days;
+    });
+    select.addEventListener('change', async () => {
+      this.plugin.settings.timelineDays = Number(select.value);
+      await this.plugin.saveSettings();
+      this.plugin.refreshViews();
+    });
+
+    const stats = this.plugin.getStats(this.plugin.settings.timelineDays);
+    const statGrid = timeline.createDiv({ cls: 'inktrace-stat-grid' });
+    this.addStat(statGrid, '累计写作', formatDuration(stats.totalSeconds));
+    this.addStat(statGrid, '活跃笔记', `${stats.noteCount} 篇`);
+    this.addStat(statGrid, '写作区段', `${stats.sessionCount} 段`);
+    this.addStat(statGrid, '活跃日期', `${stats.activeDays} 天`);
+
+    const sessions = this.plugin.getVisibleSessions(this.plugin.settings.timelineDays);
+    if (!sessions.length) {
+      timeline.createDiv({
+        cls: 'inktrace-empty',
+        text: '还没有写作记录。打开一篇 Markdown 笔记并进行编辑后，InkTrace 会在这里生成写作区段。'
+      });
+      this.host.scrollTop = this.overviewScroll;
+      return;
+    }
+
+    this.renderGantt(timeline, sessions, revision, scrollPosition);
+    this.host.scrollTop = this.overviewScroll;
+  }
+
+  renderVaultSummary(container) {
+    const today = moment().utcOffset(480);
+    const { firstDate, noteCount, tagCount } = this.plugin.getVaultSummary();
+    const summary = container.createDiv({ cls: 'inktrace-vault-summary' });
+    summary.createEl('h3', { text: '仓库概况' });
+    const weekday = ['日', '一', '二', '三', '四', '五', '六'][today.day()];
+    const date = summary.createDiv();
+    date.createSpan({ text: '今天是 ' });
+    date.createEl('strong', { text: `${today.format('YYYY 年 M 月 D 日')}，星期${weekday}` });
+    date.createSpan({ cls: 'inktrace-vault-year-day', text: `，今年第 ${today.dayOfYear()} 天。` });
+    const days = firstDate ? 1 + (Date.parse(`${today.format('YYYY-MM-DD')}T00:00:00Z`) - Date.parse(`${firstDate}T00:00:00Z`)) / DAY_MS : 0;
+    const vault = summary.createDiv();
+    vault.createSpan({ text: '你已使用 Obsidian ' });
+    vault.createEl('strong', { text: `${Math.max(0, days)} 天` });
+    vault.createSpan({ text: '，共有 ' });
+    vault.createEl('strong', { text: `${noteCount} 篇笔记` });
+    vault.createSpan({ text: '、' });
+    vault.createEl('strong', { text: `${tagCount} 个不同标签` });
+    vault.createSpan({ text: '。' });
+  }
+
+  renderHeatmap(container, scrollPosition) {
+    const activity = this.plugin.getHeatmapActivity();
+    const today = Date.parse(`${moment().utcOffset(480).format('YYYY-MM-DD')}T00:00:00Z`);
+    const currentYear = new Date(today).getUTCFullYear();
+    const years = [...new Set([currentYear, ...[...activity.keys()].map((date) => Number(date.slice(0, 4)))])]
+      .filter((year) => year <= currentYear).sort((a, b) => b - a);
+    const metrics = [
+      { name: 'active', label: '活跃笔记', value: (day) => new Set([...day.created, ...day.edited]).size },
+      { name: 'created', label: '新增笔记', value: (day) => day.created.size },
+      { name: 'edited', label: '编辑笔记', value: (day) => day.edited.size },
+      { name: 'time', label: '写作时长', value: (day) => day.seconds },
+      { name: 'sessions', label: '写作区段', value: (day) => day.sessions }
+    ];
+    const period = this.heatmapPeriod || 'recent';
+    const recentPeriods = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
+    this.heatmapPeriod = recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
+    const metric = metrics.find((entry) => entry.name === this.heatmapMetric) || metrics[0];
+    const recentDays = recentPeriods[this.heatmapPeriod];
+    const start = recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
+    const end = recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
+    const cacheKey = `${this.heatmapPeriod}:${metric.name}:${start}:${end}:${years.join(',')}`;
+    if (this.heatmapPanel?.key === cacheKey) {
+      container.appendChild(this.heatmapPanel.section);
+      this.heatmapPanel.calendar.updateActivity(activity);
+      const scroll = this.heatmapPanel.calendar.scroll;
+      this.restoreHeatmapScroll(scroll, scrollPosition);
+      this.renderedHeatmapPeriod = this.heatmapPeriod;
+      return;
+    }
+    const section = container.createDiv({ cls: 'inktrace-heatmap' });
+    const heading = section.createDiv({ cls: 'inktrace-heatmap-heading' });
+    heading.createEl('h3', { text: '写作热力图' });
+    const controls = heading.createDiv({ cls: 'inktrace-heatmap-controls' });
+    const metricControl = controls.createSpan({ cls: 'inktrace-range-control' });
+    const metricSelect = metricControl.createEl('select', { attr: { 'aria-label': '热力图统计指标' } });
+    setIcon(metricControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    for (const entry of metrics) metricSelect.createEl('option', { value: entry.name, text: entry.label }).selected = entry.name === metric.name;
+    metricSelect.addEventListener('change', () => { this.heatmapMetric = metricSelect.value; this.render(); });
+    const periodControl = controls.createSpan({ cls: 'inktrace-range-control' });
+    const periodSelect = periodControl.createEl('select', { attr: { 'aria-label': '热力图日期范围' } });
+    setIcon(periodControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    for (const [value, days] of Object.entries(recentPeriods)) periodSelect.createEl('option', { value, text: `最近 ${days} 天` });
+    for (const year of years) periodSelect.createEl('option', { value: String(year), text: `${year} 年` });
+    periodSelect.value = this.heatmapPeriod;
+    periodSelect.addEventListener('change', () => { this.heatmapPeriod = periodSelect.value; this.render(); });
+    const calendar = this.renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition);
+    this.heatmapPanel = { key: cacheKey, section, calendar };
+    this.renderedHeatmapPeriod = this.heatmapPeriod;
+  }
+
+  restoreHeatmapScroll(scroll, position) {
+    const place = () => { scroll.scrollLeft = typeof position === 'number' ? position : scroll.scrollWidth; };
+    place();
+    let previousWidth = scroll.clientWidth;
+    let previousMax = scroll.scrollWidth - previousWidth;
+    this.heatmapMeasuredMax = previousWidth ? previousMax : Infinity;
+    this.heatmapResize = new ResizeObserver(() => {
+      if (!scroll.clientWidth) return;
+      const atEnd = scroll.scrollLeft >= previousMax - 2;
+      if (!previousWidth) place();
+      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
+      previousWidth = scroll.clientWidth;
+      previousMax = scroll.scrollWidth - previousWidth;
+      this.heatmapMeasuredMax = previousMax;
+    });
+    this.heatmapResize.observe(scroll);
+  }
+
+  renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition) {
+    const empty = { created: new Set(), edited: new Set(), seconds: 0, sessions: 0 };
+    let currentActivity = activity;
+    const dayAt = (date) => currentActivity.get(date) || empty;
+    const offset = (new Date(start).getUTCDay() + 6) % 7;
+    const days = Math.round((end - start) / DAY_MS) + 1;
+    const weeks = Math.ceil((offset + days) / 7);
+    const dates = Array.from({ length: days }, (_, index) => new Date(start + index * DAY_MS).toISOString().slice(0, 10));
+    let maximumValue = 0;
+    const rangeLabel = `${dates[0]} 至 ${dates.at(-1)}`;
+    const calendar = section.createDiv({ cls: 'inktrace-heatmap-calendar' });
+    section.style.setProperty('--inktrace-heatmap-weeks', String(weeks));
+    const weekdays = calendar.createDiv({ cls: 'inktrace-heatmap-weekdays', attr: { 'aria-hidden': 'true' } });
+    weekdays.createSpan();
+    for (const label of ['一', '', '三', '', '五', '', '日']) weekdays.createSpan({ text: label });
+    const scroll = calendar.createDiv({ cls: 'inktrace-heatmap-scroll' });
+    const grid = scroll.createDiv({ cls: 'inktrace-heatmap-grid', attr: { role: 'group', 'aria-label': `${rangeLabel} · ${metric.label}` } });
+    grid.style.setProperty('--inktrace-heatmap-weeks', String(weeks));
+    if (!dates.includes(this.heatmapSelectedDay)) {
+      this.heatmapSelectedDay = [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
+    }
+    let selectedCell;
+    const cells = new Map();
+    const months = new Map();
+    for (const [index, date] of dates.entries()) {
+      const weekday = (offset + index) % 7;
+      const week = Math.floor((offset + index) / 7) + 1;
+      if (index === 0 || date.endsWith('-01')) months.set(week, `${Number(date.slice(5, 7))}月`);
+      const cell = grid.createEl('button', {
+        cls: 'inktrace-heatmap-cell', attr: { 'data-date': date, 'data-level': '0', 'aria-pressed': String(date === this.heatmapSelectedDay), tabindex: date === this.heatmapSelectedDay ? '0' : '-1' }
+      });
+      cell.style.gridColumn = String(week);
+      cell.style.gridRow = String(weekday + 2);
+      cells.set(date, cell);
+      if (date === this.heatmapSelectedDay) selectedCell = cell;
+    }
+    for (const [week, label] of months) {
+      const month = grid.createSpan({ cls: 'inktrace-heatmap-month', text: label });
+      month.style.gridColumn = `${week} / span ${Math.min(3, weeks - week + 1)}`;
+      month.style.gridRow = '1';
+    }
+    const footer = section.createDiv({ cls: 'inktrace-heatmap-footer' });
+    footer.createSpan({ cls: 'inktrace-heatmap-range', text: rangeLabel });
+    const legend = footer.createDiv({ cls: 'inktrace-heatmap-legend', attr: { 'aria-label': '颜色从浅到深表示活动量增加' } });
+    legend.createSpan({ text: '少' });
+    for (let level = 0; level <= 4; level++) legend.createSpan({ cls: 'inktrace-heatmap-swatch', attr: { 'data-level': String(level) } });
+    legend.createSpan({ text: '多' });
+    const detail = section.createDiv({ cls: 'inktrace-heatmap-detail', attr: { 'aria-live': 'polite' } });
+    const showDay = (date) => {
+      const day = dayAt(date);
+      const notes = [...new Set([...day.created, ...day.edited])];
+      detail.empty();
+      detail.createEl('strong', { cls: 'inktrace-heatmap-day', text: date });
+      const metrics = detail.createDiv({ cls: 'inktrace-heatmap-day-metrics' });
+      for (const [label, value] of [['活跃', `${notes.length} 篇`], ['新增', `${day.created.size} 篇`], ['编辑', `${day.edited.size} 篇`], ['区段', String(day.sessions)], ['写作', formatDuration(day.seconds)]]) {
+        const item = metrics.createSpan({ cls: label === '写作' ? 'inktrace-heatmap-duration' : '' });
+        item.createSpan({ text: label });
+        item.createEl('strong', { text: value });
+      }
+      if (notes.length) detail.createDiv({ cls: 'inktrace-heatmap-note-list', text: `笔记 · ${notes.slice(0, 6).map(noteName).join('、')}${notes.length > 6 ? ` 等 ${notes.length} 篇` : ''}`, attr: { title: notes.join('\n') } });
+    };
+    let displayedActivity = null;
+    const updateActivity = (nextActivity) => {
+      const previous = displayedActivity;
+      const previousMaximum = maximumValue;
+      currentActivity = nextActivity;
+      maximumValue = dates.reduce((max, date) => Math.max(max, metric.value(dayAt(date))), 0);
+      for (const [date, cell] of cells) {
+        if (previous && previousMaximum === maximumValue && previous.get(date) === currentActivity.get(date)) continue;
+        const day = dayAt(date);
+        const value = metric.value(day);
+        const level = value > 0 ? Math.min(4, Math.ceil(value / maximumValue * 4)) : 0;
+        const activeCount = new Set([...day.created, ...day.edited]).size;
+        const label = `${date} · 活跃 ${activeCount} 篇 · 新增 ${day.created.size} 篇 · 编辑 ${day.edited.size} 篇 · ${day.sessions} 个写作区段 · ${formatDuration(day.seconds)}`;
+        if (cell.dataset.level !== String(level)) cell.dataset.level = String(level);
+        if (cell.title !== label) {
+          cell.title = label;
+          cell.setAttribute('aria-label', label);
+        }
+      }
+      displayedActivity = currentActivity;
+      showDay(this.heatmapSelectedDay);
+    };
+    grid.addEventListener('mouseover', (event) => {
+      const cell = event.target.closest('.inktrace-heatmap-cell');
+      if (cell) showDay(cell.dataset.date);
+    });
+    grid.addEventListener('mouseleave', () => showDay(this.heatmapSelectedDay));
+    grid.addEventListener('focusin', (event) => {
+      if (event.target.dataset.date) showDay(event.target.dataset.date);
+    });
+    const selectDay = (cell) => {
+      selectedCell?.setAttribute('aria-pressed', 'false');
+      if (selectedCell) selectedCell.tabIndex = -1;
+      this.heatmapSelectedDay = cell.dataset.date;
+      selectedCell = cells.get(this.heatmapSelectedDay);
+      selectedCell?.setAttribute('aria-pressed', 'true');
+      if (selectedCell) selectedCell.tabIndex = 0;
+      showDay(this.heatmapSelectedDay);
+    };
+    grid.addEventListener('click', (event) => {
+      const cell = event.target.closest('.inktrace-heatmap-cell');
+      if (cell) selectDay(cell);
+    });
+    grid.addEventListener('keydown', (event) => {
+      const movement = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
+      if (movement === undefined || !event.target.dataset.date) return;
+      event.preventDefault();
+      const index = Math.max(0, Math.min(dates.length - 1, dates.indexOf(event.target.dataset.date) + movement));
+      const cell = cells.get(dates[index]);
+      if (cell) { selectDay(cell); cell.focus(); }
+    });
+    updateActivity(activity);
+    this.restoreHeatmapScroll(scroll, scrollPosition);
+    return { scroll, updateActivity };
+  }
+
+  renderGantt(container, sessions, revision, scrollPosition) {
+    const rangeEnd = Date.now();
+    const days = this.plugin.settings.timelineDays;
+    const span = days * 86400000;
+    const rangeStart = rangeEnd - span;
+    const heading = container.createDiv({ cls: 'inktrace-gantt-meta' });
+    const timeLabel = heading.createSpan({ cls: 'inktrace-gantt-timezone' });
+    timeLabel.createSpan({ text: '北京时间' });
+    timeLabel.createSpan({ cls: 'inktrace-gantt-date-range', text: ` · ${formatDateTime(rangeStart).slice(5, 10)} 至 ${formatDateTime(rangeEnd).slice(5, 10)}` });
+    const legend = container.createDiv({ cls: 'inktrace-gantt-legend', attr: { role: 'group', 'aria-label': '笔记颜色图例' } });
+    const scroll = container.createDiv({
+      cls: 'inktrace-gantt-scroll', attr: { tabindex: '0', role: 'region', 'aria-label': '写作区段甘特图' }
+    });
+    const chart = scroll.createDiv({ cls: 'inktrace-gantt' });
+    const axis = chart.createDiv({ cls: 'inktrace-gantt-axis' });
+    const plot = chart.createDiv({ cls: 'inktrace-gantt-plot' });
+    const grid = plot.createDiv({ cls: 'inktrace-gantt-grid' });
+    const offset = 8 * 3600000;
+    const markers = new Map();
+    const entries = [];
+    const minimumBarWidth = 5;
+    const hideHover = () => { this.ganttHover?.remove(); this.ganttHover = null; };
+    const showHover = (entry, session) => {
+      hideHover();
+      const tooltip = this.ganttHover = this.host.ownerDocument.body.createDiv({
+        cls: 'inktrace-gantt-hover', attr: { role: 'tooltip', 'data-inktrace-theme': this.plugin.settings.timelineTheme }
+      });
+      tooltip.createDiv({ cls: 'inktrace-gantt-hover-note', text: noteName(session.filePath) });
+      for (const [label, value] of [
+        ['开始', formatDateTime(session.start)],
+        ['写作时长', formatSessionDuration(session)],
+        ['停止', formatDateTime(session.lastActivityAt || session.start)]
+      ]) {
+        const cell = tooltip.createDiv();
+        cell.createSpan({ cls: 'inktrace-gantt-hover-label', text: label });
+        cell.createSpan({ text: value });
+      }
+      const bounds = scroll.getBoundingClientRect();
+      const bar = entry.getBoundingClientRect();
+      const left = Math.max(8, bounds.left);
+      const right = Math.min(window.innerWidth - 8, bounds.right);
+      tooltip.style.width = `${Math.min(Math.max(340, bar.width), Math.max(0, right - left))}px`;
+      tooltip.style.left = `${Math.max(left, Math.min(right - tooltip.offsetWidth, (bar.left + bar.right - tooltip.offsetWidth) / 2))}px`;
+      tooltip.style.top = `${bar.top >= tooltip.offsetHeight + 12 ? bar.top - tooltip.offsetHeight - 8 : bar.bottom + 8}px`;
+    };
+    const ordered = [...sessions].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+    for (const session of ordered) {
+      const end = Date.parse(session.lastActivityAt || session.start);
+      if (end < rangeStart) continue;
+      const start = Math.max(rangeStart, Date.parse(session.start));
+      if (start > rangeEnd) continue;
+      const left = (start - rangeStart) / span * 100;
+      const width = Math.max(0, (Math.min(end, rangeEnd) - start) / span * 100);
+      const entry = plot.createDiv({ cls: 'inktrace-gantt-entry' });
+      entries.push({ entry, left, width });
+      entry.style.left = `${left}%`;
+      entry.style.width = `max(${minimumBarWidth}px, ${width}%)`;
+      this.setSessionColor(entry, session.filePath);
+      const note = entry.createEl('button', { cls: 'inktrace-gantt-note', text: noteName(session.filePath) });
+      note.title = session.filePath;
+      const showNote = () => { this.notePath = session.filePath; this.render(); };
+      note.addEventListener('click', showNote);
+      const marker = entry.createEl('button', {
+        cls: 'inktrace-gantt-snapshot', attr: { 'aria-label': `查看写作区段与文件快照 · ${noteName(session.filePath)}` }
+      });
+      setIcon(marker, 'history');
+      marker.addEventListener('click', () => this.plugin.openSnapshot(session, showNote));
+      entry.addEventListener('mouseenter', () => showHover(entry, session));
+      entry.addEventListener('mouseleave', hideHover);
+      entry.addEventListener('focusin', () => showHover(entry, session));
+      entry.addEventListener('focusout', (event) => {
+        if (!entry.contains(event.relatedTarget)) hideHover();
+      });
+      if (!markers.has(session.filePath)) markers.set(session.filePath, []);
+      markers.get(session.filePath).push({ session, button: entry });
+    }
+    this.renderGanttLegend(legend, plot, markers);
+    const stored = this.plugin.settings.ganttZoom?.[days];
+    let zoom = Math.max(1, Math.min(1024, Number(stored?.scale) || 1));
+    const plotOffset = () => plot.getBoundingClientRect().left - scroll.getBoundingClientRect().left + scroll.scrollLeft;
+    const renderTicks = () => {
+      axis.empty();
+      grid.empty();
+      const width = plot.clientWidth;
+      if (!width) return;
+      const compact = scroll.clientWidth < 480;
+      const minStep = span * (compact ? 72 : 105) / width / 1000;
+      const stepSeconds = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600,
+        43200, 86400, 172800, 432000, 864000, 1296000, 2592000, 5184000, 10368000]
+        .find((seconds) => seconds >= minStep) || 10368000;
+      const step = stepSeconds * 1000;
+      const leftEdge = scroll.scrollLeft - plotOffset();
+      const visibleStart = rangeStart + Math.max(0, leftEdge - 105) / width * span;
+      const visibleEnd = rangeStart + Math.min(width, leftEdge + scroll.clientWidth + 105) / width * span;
+      for (let tick = Math.ceil((visibleStart + offset) / step) * step - offset; tick <= visibleEnd; tick += step) {
+        const left = `${(tick - rangeStart) / span * 100}%`;
+        const date = formatDateTime(tick);
+        const text = compact && stepSeconds < 86400
+          ? date.slice(11, stepSeconds < 60 ? 19 : 16)
+          : date.slice(5, stepSeconds < 60 ? 19 : stepSeconds < 86400 ? 16 : 10);
+        const label = axis.createSpan({ text, attr: { title: date } });
+        label.style.left = left;
+        const center = (tick - rangeStart) / span * width - leftEdge;
+        if (center - label.offsetWidth / 2 < 0 || center + label.offsetWidth / 2 > scroll.clientWidth) label.style.visibility = 'hidden';
+        grid.createDiv({ cls: 'inktrace-gantt-gridline' }).style.left = left;
+      }
+    };
+    const layout = () => {
+      const style = getComputedStyle(chart);
+      const margins = parseFloat(style.marginLeft) + parseFloat(style.marginRight);
+      const baseWidth = Math.max(120, scroll.clientWidth - margins);
+      chart.style.width = `${Math.floor(baseWidth * zoom)}px`;
+      const laneEnds = [];
+      const plotWidth = plot.clientWidth || baseWidth * zoom;
+      for (const { entry, left, width } of entries) {
+        const start = left / 100 * plotWidth;
+        const barWidth = Math.max(minimumBarWidth, width / 100 * plotWidth);
+        let lane = laneEnds.findIndex((right) => right <= start);
+        if (lane < 0) lane = laneEnds.length;
+        laneEnds[lane] = start + barWidth + 3;
+        entry.toggleClass('is-compact', barWidth < 72);
+        entry.style.top = `${lane * 28 + 5}px`;
+      }
+      plot.style.height = `${Math.max(1, laneEnds.length) * 28 + 4}px`;
+    };
+    if (!entries.length) plot.createDiv({ cls: 'inktrace-live-empty', text: '该时段没有正文编辑记录。' });
+    const zoomLabel = heading.createSpan({ cls: 'inktrace-zoom-label', attr: { title: '在图上按 Ctrl + 滚轮缩放' } });
+    const updateZoomLabel = () => { zoomLabel.textContent = `Ctrl + 滚轮 · ${Number(zoom.toFixed(2))}×`; };
+    layout();
+    updateZoomLabel();
+    const place = () => {
+      scroll.scrollLeft = typeof scrollPosition === 'number' ? scrollPosition : scrollPosition === 'end' || zoom === 1 || !Number.isFinite(stored?.center)
+        ? scroll.scrollWidth : plotOffset() + stored.center * plot.clientWidth - scroll.clientWidth / 2;
+    };
+    place();
+    let previousWidth = scroll.clientWidth;
+    let previousMax = scroll.scrollWidth - previousWidth;
+    renderTicks();
+    scroll.addEventListener('scroll', () => { hideHover(); renderTicks(); }, { passive: true });
+    this.ganttResize = new ResizeObserver(() => {
+      if (!scroll.clientWidth) return;
+      hideHover();
+      const atEnd = scroll.scrollLeft >= previousMax - 2;
+      layout();
+      if (!previousWidth) place();
+      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
+      previousWidth = scroll.clientWidth;
+      previousMax = scroll.scrollWidth - previousWidth;
+      renderTicks();
+    });
+    this.ganttResize.observe(scroll);
+    scroll.addEventListener('wheel', (event) => {
+      if (!event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 100 : event.deltaY;
+      const nextZoom = Math.max(1, Math.min(1024, zoom * Math.exp(-Math.max(-120, Math.min(120, delta)) / 240)));
+      if (nextZoom === zoom || !plot.clientWidth) return;
+      const pointer = event.clientX - scroll.getBoundingClientRect().left;
+      const anchor = Math.max(0, Math.min(1, (scroll.scrollLeft + pointer - plotOffset()) / plot.clientWidth));
+      zoom = nextZoom;
+      layout();
+      scroll.scrollLeft = plotOffset() + anchor * plot.clientWidth - pointer;
+      previousMax = scroll.scrollWidth - scroll.clientWidth;
+      renderTicks();
+      updateZoomLabel();
+      const center = Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth));
+      this.plugin.settings.ganttZoom = { ...this.plugin.settings.ganttZoom, [days]: { scale: zoom, center } };
+      this.plugin.scheduleSave();
+    }, { passive: false });
+    void this.updateSnapshotMarkers(markers, revision);
+  }
+
+  buildSessionColors() {
+    const colors = new Map();
+    const available = new Set([0, 1, 2, 3, 4, 5]);
+    for (const path of new Set(this.plugin.data.sessions.map((session) => session.filePath))) {
+      if (available.size) {
+        let index = 0;
+        for (const character of path) index = (index * 31 + character.codePointAt(0)) % 6;
+        while (!available.has(index)) index = (index + 1) % 6;
+        available.delete(index);
+        colors.set(path, `var(--inktrace-color-${index})`);
+      } else {
+        const hue = ((colors.size - 6) * 137.508 + 17) % 360;
+        colors.set(path, `hsl(${hue.toFixed(3)} 67% var(--inktrace-generated-lightness))`);
+      }
+    }
+    return colors;
+  }
+
+  setSessionColor(element, path) {
+    element.style.setProperty('--inktrace-session-color', this.sessionColors.get(path) || 'var(--interactive-accent)');
+  }
+
+  renderGanttLegend(legend, plot, markers) {
+    if (!markers.size) { legend.remove(); return; }
+    const paths = [...markers.keys()];
+    const nameCounts = new Map();
+    for (const path of paths) nameCounts.set(noteName(path), (nameCounts.get(noteName(path)) || 0) + 1);
+    const highlight = (path) => {
+      plot.toggleClass('has-legend-highlight', path !== null);
+      for (const [filePath, entries] of markers) {
+        for (const { button } of entries) button.toggleClass('is-legend-highlighted', filePath === path);
+      }
+    };
+    const list = legend.createDiv({ cls: 'inktrace-gantt-legend-list' });
+    for (const path of paths) {
+      const name = noteName(path);
+      const item = list.createEl('button', {
+        cls: 'inktrace-gantt-legend-item', attr: { title: path, 'aria-label': `查看笔记写作区段 · ${path}` }
+      });
+      this.setSessionColor(item, path);
+      item.createSpan({ cls: 'inktrace-gantt-legend-swatch', attr: { 'aria-hidden': 'true' } });
+      item.createSpan({ cls: 'inktrace-gantt-legend-name', text: nameCounts.get(name) > 1 ? path.replace(/\.md$/i, '') : name });
+      item.addEventListener('mouseenter', () => highlight(path));
+      item.addEventListener('mouseleave', () => highlight(null));
+      item.addEventListener('focus', () => highlight(path));
+      item.addEventListener('blur', () => highlight(null));
+      item.addEventListener('click', () => { this.notePath = path; this.render(); });
+    }
+    legend.createDiv({ cls: 'inktrace-gantt-legend-hint', text: '淡色 无快照 · 鲜色 有快照' });
+  }
+
+  renderChronology(container, sessions, revision) {
+    const timeline = container.createDiv({ cls: 'inktrace-chronology' });
+    const summary = timeline.createDiv({ cls: 'inktrace-detail-summary' });
+    const totals = [
+      [formatDuration(sessions.reduce((total, session) => total + session.activeSeconds, 0)), '累计写作'],
+      [String(sessions.length), '区段'],
+      [String(new Set(sessions.map((session) => formatDateTime(session.start).slice(0, 10))).size), '活跃日期'],
+      [String(sessions.filter((session) => session.activeSeconds === 0 && session.editCount === 1).length), '瞬时编辑']
+    ];
+    for (const [value, label] of totals) {
+      const item = summary.createSpan();
+      item.createEl('strong', { text: value });
+      item.createSpan({ text: label });
+    }
+    const heading = timeline.createDiv({ cls: 'inktrace-chronology-heading' });
+    heading.createEl('h3', { text: '全部写作区段' });
+    heading.createSpan({ text: '北京时间 · 最新在上' });
+    const maximum = sessions.reduce((max, session) => Math.max(max, session.activeSeconds), 0);
+    const markers = new Map();
+    const groups = new Map();
+    const ordered = [...sessions].sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+    for (const session of ordered) {
+      const day = formatDateTime(session.start).slice(0, 10);
+      if (!groups.has(day)) groups.set(day, []);
+      groups.get(day).push(session);
+    }
+    if (!groups.size) timeline.createDiv({ cls: 'inktrace-live-empty', text: '这篇笔记暂无写作区段。' });
+    for (const [day, daySessions] of groups) {
+      const group = timeline.createEl('section', { cls: 'inktrace-day' });
+      const dayHeading = group.createDiv({ cls: 'inktrace-detail-day-heading' });
+      const dateLabel = dayHeading.createEl('h4', { text: day });
+      dateLabel.createSpan({ cls: 'inktrace-detail-weekday', text: moment(daySessions[0].start).utcOffset(480).locale('zh-cn').format('dddd') });
+      const dayTotal = dayHeading.createDiv({ cls: 'inktrace-detail-day-total', text: `${daySessions.length} 段` });
+      dayTotal.createEl('strong', { text: formatDuration(daySessions.reduce((total, session) => total + session.activeSeconds, 0)) });
+      const labels = group.createDiv({ cls: 'inktrace-duration-columns inktrace-duration-columns-heading' });
+      for (const label of ['开始', '结束', '时长比例', '有效时长', '']) labels.createSpan({ text: label });
+      for (const session of daySessions) {
+        const start = formatDateTime(session.start);
+        const end = formatDateTime(session.lastActivityAt || session.start);
+        const instant = session.activeSeconds === 0 && session.editCount === 1;
+        const ratio = maximum ? Math.min(1, Math.max(0, session.activeSeconds / maximum)) : 0;
+        const button = group.createEl('button', {
+          cls: 'inktrace-duration-columns inktrace-duration-row',
+          attr: { 'aria-label': `${start} 至 ${end} · ${formatSessionDuration(session)} · 查看写作区段与文件快照` }
+        });
+        this.setSessionColor(button, session.filePath);
+        button.style.setProperty('--inktrace-duration-strength', `${24 + ratio * 76}%`);
+        button.createEl('time', { text: start.slice(11), attr: { datetime: session.start } });
+        const endTime = button.createEl('time', { cls: 'inktrace-duration-end', attr: { datetime: session.lastActivityAt || session.start } });
+        if (instant) endTime.textContent = '—';
+        else {
+          if (start.slice(0, 10) !== end.slice(0, 10)) endTime.createSpan({ cls: 'inktrace-duration-end-date', text: end.slice(5, 10) });
+          endTime.createSpan({ text: end.slice(11) });
+        }
+        const track = button.createSpan({ cls: 'inktrace-duration-track' });
+        if (!session.activeSeconds) track.createSpan({ cls: 'inktrace-duration-dot' });
+        else track.createSpan({ cls: 'inktrace-duration-fill' }).style.width = `${ratio * 100}%`;
+        const duration = button.createSpan({ cls: 'inktrace-duration-value', text: formatSessionDuration(session) });
+        duration.toggleClass('is-instant', instant);
+        setIcon(button.createSpan({ cls: 'inktrace-duration-history', attr: { 'aria-hidden': 'true' } }), 'history');
+        button.addEventListener('click', () => this.plugin.openSnapshot(session));
+        if (!markers.has(session.filePath)) markers.set(session.filePath, []);
+        markers.get(session.filePath).push({ session, button });
+      }
+    }
+    if (groups.size) timeline.createDiv({ cls: 'inktrace-detail-caption', text: '时长条以本篇最长区段为基准，颜色随时长加深。灰色历史图标表示暂无快照。' });
+    void this.updateSnapshotMarkers(markers, revision);
+  }
+
+  async updateSnapshotMarkers(markers, revision) {
+    for (const [path, entries] of markers) {
+      if (this.revision !== revision || !this.plugin.timelineViews.has(this)) return;
+      const snapshots = await this.plugin.getSnapshotTimes(path);
+      if (this.revision !== revision || !this.plugin.timelineViews.has(this)) return;
+      for (const { session, button } of entries) {
+        const hasSnapshot = snapshots && this.plugin.matchSnapshots(session, snapshots).length > 0;
+        button.toggleClass('has-snapshot', !!hasSnapshot);
+        button.title = hasSnapshot ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照';
+      }
+    }
+  }
+
+  addStat(parent, label, value) {
+    const card = parent.createDiv({ cls: 'inktrace-stat-card' });
+    card.createDiv({ cls: 'inktrace-stat-label', text: label });
+    card.createDiv({ cls: 'inktrace-stat-value', text: value });
+  }
+
+  renderLivePanel(container) {
+    if (!this.plugin.settings.showIdleProgress || !this.plugin.openSessions.size) return;
+    const panel = container.createDiv({ cls: 'inktrace-live-panel' });
+    panel.createDiv({ cls: 'inktrace-section-title', text: '当前写作区段' });
+
+    for (const session of this.plugin.openSessions.values()) {
+      const fileRow = panel.createDiv({ cls: 'inktrace-live-row' });
+      const title = fileRow.createDiv({ cls: 'inktrace-live-title' });
+      title.createSpan({ text: session.filePath.split('/').pop().replace(/\.md$/i, '') });
+      const state = title.createSpan({ cls: 'inktrace-live-state' });
+      const track = fileRow.createDiv({ cls: 'inktrace-progress-track' });
+      const fill = track.createDiv({ cls: 'inktrace-progress-fill' });
+      this.liveRows.push({ session, state, fill });
+      fileRow.createDiv({
+        cls: 'inktrace-live-meta',
+        text: `最近编辑 ${formatDateTime(session.lastActivityAt)} · 已记录 ${formatDuration(session.activeSeconds)}`
+      });
+    }
+    this.updateCountdowns();
+  }
+
+  updateCountdowns() {
+    const timeout = this.plugin.settings.idleTimeoutMinutes * 60000;
+    for (const { session, state, fill } of this.liveRows) {
+      const remaining = this.plugin.getRemainingTime(session);
+      state.textContent = `距离暂停 ${formatCountdown(remaining)}`;
+      fill.style.width = `${(1 - remaining / timeout) * 100}%`;
+    }
+  }
+
+  renderPendingNotes(container) {
+    const pending = this.plugin.getPendingNotes();
+    if (!pending.length) return;
+    const section = container.createDiv({ cls: 'inktrace-pending-panel' });
+    const heading = section.createDiv({ cls: 'inktrace-section-heading' });
+    heading.createDiv({ cls: 'inktrace-section-title', text: '待标记完成的笔记' });
+    heading.createDiv({ cls: 'inktrace-section-count', text: `${pending.length} 篇` });
+
+    for (const item of pending) {
+      const row = section.createDiv({ cls: 'inktrace-pending-row' });
+      const info = row.createDiv({ cls: 'inktrace-pending-info' });
+      const link = info.createEl('a', { text: item.file.basename });
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        this.openFile(item.file.path);
+      });
+      info.createDiv({
+        cls: 'inktrace-pending-meta',
+        text: `最近写作 ${formatDateTime(item.lastActivityAt)} · 累计 ${formatDuration(item.totalSeconds)}`
+      });
+      const actions = row.createDiv({ cls: 'inktrace-pending-actions' });
+      const openButton = actions.createEl('button', { text: '打开' });
+      openButton.addEventListener('click', () => this.openFile(item.file.path));
+      const completeButton = actions.createEl('button', { text: '标记完成' });
+      if (this.plugin.completionWrites.has(item.file)) {
+        completeButton.disabled = true;
+        completeButton.textContent = '标记中…';
+      }
+      completeButton.addEventListener('click', async () => {
+        completeButton.disabled = true;
+        completeButton.textContent = '标记中…';
+        await this.plugin.markComplete(item.file);
+      });
+    }
+  }
+}
+
+class InkTraceSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl('h2', { text: 'InkTrace 设置' });
+
+    new Setting(containerEl)
+      .setName('启用写作追踪')
+      .setDesc('监听 Markdown 笔记的实际编辑事件。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.trackingEnabled)
+        .onChange(async (value) => {
+          this.plugin.settings.trackingEnabled = value;
+          if (!value) {
+            for (const [path, session] of this.plugin.openSessions) {
+              this.plugin.finalizeSession(path, new Date(session.lastActivityAt));
+            }
+          }
+          this.plugin.refreshViews();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('空闲阈值')
+      .setDesc('连续两次编辑超过这个时间后，上一段写作会结束。')
+      .addText((text) => text
+        .setPlaceholder('5')
+        .setValue(String(this.plugin.settings.idleTimeoutMinutes))
+        .onChange(async (value) => {
+          const minutes = Math.max(1, Math.min(120, Number(value) || 5));
+          this.plugin.settings.idleTimeoutMinutes = minutes;
+          for (const path of this.plugin.openSessions.keys()) this.plugin.scheduleFinalize(path);
+          this.plugin.updateCountdowns();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('写入 frontmatter 汇总')
+      .setDesc('写作区段结束时，将累计写作时间和最近写作时间写回当前笔记。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.writeFrontmatter)
+        .onChange(async (value) => {
+          this.plugin.settings.writeFrontmatter = value;
+          await this.plugin.saveSettings();
+        }));
+
+    this.renderPropertySettings(containerEl.createDiv({ cls: 'inktrace-property-settings' }));
+
+    new Setting(containerEl)
+      .setName('显示空闲暂停进度')
+      .setDesc('在 InkTrace 时间线顶部显示当前写作区段距离自动暂停的剩余时间。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.showIdleProgress)
+        .onChange(async (value) => {
+          this.plugin.settings.showIdleProgress = value;
+          await this.plugin.saveSettings();
+          this.plugin.refreshViews();
+        }));
+
+    new Setting(containerEl)
+      .setName('状态栏写作倒计时')
+      .setDesc('在桌面端右下角显示当前笔记距离自动暂停的时间。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.showStatusCountdown)
+        .onChange(async (value) => {
+          this.plugin.settings.showStatusCountdown = value;
+          this.plugin.updateStatusCountdown();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('状态栏倒计时样式')
+      .addDropdown((dropdown) => dropdown
+        .addOption('progress', '迷你进度条与倒计时')
+        .addOption('text', '文字与倒计时')
+        .setValue(this.plugin.settings.statusCountdownStyle)
+        .onChange(async (value) => {
+          this.plugin.settings.statusCountdownStyle = value;
+          this.plugin.updateStatusCountdown();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('时间线打开位置')
+      .addDropdown((dropdown) => dropdown
+        .addOption('sidebar', '右侧边栏')
+        .addOption('modal', '中央弹窗')
+        .setValue(this.plugin.settings.timelinePlacement)
+        .onChange(async (value) => {
+          this.plugin.settings.timelinePlacement = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('时间线主题')
+      .setDesc('应用于写作总览、单篇笔记详情和文件快照。')
+      .addDropdown((dropdown) => dropdown
+        .addOptions(TIMELINE_THEMES)
+        .setValue(this.plugin.settings.timelineTheme)
+        .onChange(async (value) => {
+          this.plugin.settings.timelineTheme = value;
+          for (const view of this.plugin.timelineViews) view.applyTheme();
+          for (const modal of [this.plugin.timelineModal, this.plugin.snapshotModal]) {
+            if (modal) modal.modalEl.dataset.inktraceTheme = value;
+          }
+          await this.plugin.saveSettings();
+        }));
+
+    containerEl.createEl('h3', { text: '排除路径' });
+    containerEl.createDiv({
+      cls: 'setting-item-description',
+      text: '排除的笔记会跳过属性初始化（包括批量初始化）、自动属性写回和写作追踪，并从待完成列表和写作时间线中隐藏。已有写作记录会保留。'
+    });
+    this.renderExclusionSetting(containerEl, 'excludedFiles', '排除文件', '每行一个 Markdown 文件的仓库相对路径，例如 日记/示例.md。',
+      () => this.app.vault.getMarkdownFiles());
+    this.renderExclusionSetting(containerEl, 'excludedFolders', '排除文件夹', '每行一个文件夹路径，例如 Templates。包含其所有子文件夹。',
+      () => this.app.vault.getAllLoadedFiles().filter((file) => file instanceof TFolder && file.path && file.path !== '/'));
+    for (const [key, name, description] of [
+      ['includeExcludedInVaultSummary', '仓库概况统计排除路径', '开启后，排除的笔记也参与使用天数、笔记数量和标签数量统计。'],
+      ['includeExcludedInHeatmap', '热力图统计排除路径', '开启后，排除的笔记仅按文件系统的创建和修改时间计入新增和编辑，不计入写作时长和写作区段。']
+    ]) {
+      new Setting(containerEl).setName(name).setDesc(description)
+        .addToggle((toggle) => toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
+          this.plugin.settings[key] = value;
+          if (key === 'includeExcludedInHeatmap') this.plugin.heatmapMetadataActivity = null;
+          this.plugin.refreshOverviewViews();
+          await this.plugin.saveSettings();
+        }));
+    }
+  }
+
+  renderExclusionSetting(container, key, name, description, getItems) {
+    let input;
+    const save = async (value) => {
+      this.plugin.settings[key] = value;
+      this.plugin.applyExclusions();
+      await this.plugin.saveSettings();
+    };
+    new Setting(container).setName(name).setDesc(description)
+      .addTextArea((text) => {
+        input = text;
+        text.inputEl.rows = 4;
+        text.inputEl.addClass('inktrace-exclusion-input');
+        text.setValue(this.plugin.settings[key]).onChange(save);
+      })
+      .addButton((button) => button.setButtonText('选择').onClick(() => {
+        new InkTracePathPicker(this.app, getItems(), async (path) => {
+          const paths = excludedPathList(this.plugin.settings[key]);
+          if (paths.some((value) => normalizeExcludedPath(value) === normalizeExcludedPath(path))) return;
+          const value = [...paths, path].join('\n');
+          input.setValue(value);
+          await save(value);
+        }).open();
+      }));
+  }
+
+  renderPropertySettings(section) {
+    section.empty();
+    const settings = this.plugin.settings;
+    section.createEl('h3', { text: '笔记属性' });
+    let dateFormat = settings.dateFormat;
+    let dateLanguage = settings.dateWeekdayLanguage;
+    const preview = section.createDiv({ cls: 'setting-item-description' });
+    const updatePreview = () => {
+      preview.textContent = `日期预览：${moment().utcOffset(480).locale(dateLanguage).format(dateFormat)}`;
+    };
+    new Setting(section).setName('日期与时间格式')
+      .setDesc('Moment.js 格式，例如 YYYY-MM-DD dddd HH:mm:ss。三个日期属性使用相同格式。')
+      .addText((text) => {
+        text.inputEl.addClass('inktrace-date-format-input');
+        text.setValue(dateFormat).onChange((value) => { dateFormat = value.trim(); updatePreview(); });
+      });
+    new Setting(section).setName('星期语言')
+      .addDropdown((dropdown) => dropdown.addOption('en', '英文').addOption('zh-cn', '中文')
+        .setValue(dateLanguage).onChange((value) => { dateLanguage = value; updatePreview(); }));
+    updatePreview();
+    new Setting(section).setName('应用日期格式').setDesc('保存格式，并转换已有 InkTrace 日期属性的显示格式。')
+      .addButton((button) => button.setButtonText('应用').onClick(async () => {
+        if (!isValidDateFormat(dateFormat, dateLanguage)) {
+          new Notice('为保留原始时间精度，请使用能完整解析年月日及小时、分钟、秒的格式。');
+          return;
+        }
+        button.setDisabled(true);
+        try { await this.plugin.applyDateFormat(dateFormat, dateLanguage); }
+        catch { new Notice('日期格式应用失败，请重试。'); }
+        finally { button.setDisabled(false); }
+      }));
+    new Setting(section).setName('初始化时迁移正文标签')
+      .setDesc('执行初始化命令时，将正文中的 Obsidian 标签合并至 tags，并删除正文中的原标签。')
+      .addToggle((toggle) => toggle.setValue(settings.moveInlineTags).onChange(async (value) => {
+        settings.moveInlineTags = value;
+        await this.plugin.saveSettings();
+      }));
+    section.createEl('p', { cls: 'setting-item-description', text: '上下移动调整 YAML 属性顺序。额外属性仅在缺失时添加，默认值支持文本、数字、布尔值、[] 列表及 JSON。已有属性值保留。' });
+    const order = this.plugin.getPropertyOrder();
+    const saveAndRender = async () => {
+      await this.plugin.saveSettings();
+      this.renderPropertySettings(section);
+    };
+    for (const [index, name] of order.entries()) {
+      const extra = settings.extraProperties.find((property) => property.name === name);
+      const row = new Setting(section).setName(name).setDesc(extra ? '额外属性' : 'InkTrace 内置属性');
+      if (extra) {
+        row.addText((text) => text
+          .setPlaceholder('默认值')
+          .setValue(extra.value === null ? '' : typeof extra.value === 'string' ? extra.value : JSON.stringify(extra.value))
+          .onChange(async (value) => {
+            extra.value = parsePropertyDefault(value);
+            await this.plugin.saveSettings();
+          }));
+      }
+      const move = async (direction) => {
+        const next = [...order];
+        [next[index], next[index + direction]] = [next[index + direction], next[index]];
+        settings.propertyOrder = next;
+        await saveAndRender();
+      };
+      row.addButton((button) => button.setIcon('arrow-up').setTooltip('上移').setDisabled(index === 0).onClick(() => move(-1)));
+      row.addButton((button) => button.setIcon('arrow-down').setTooltip('下移').setDisabled(index === order.length - 1).onClick(() => move(1)));
+      if (extra) row.addButton((button) => button.setIcon('trash-2').setTooltip('停止自动添加').onClick(async () => {
+        settings.extraProperties = settings.extraProperties.filter((property) => property.name !== name);
+        settings.propertyOrder = order.filter((key) => key !== name);
+        await saveAndRender();
+      }));
+    }
+    let newName = '';
+    let newValue = '';
+    new Setting(section).setName('添加额外属性')
+      .addText((text) => text.setPlaceholder('属性名称').onChange((value) => { newName = value.trim(); }))
+      .addText((text) => text.setPlaceholder('默认值（可留空）').onChange((value) => { newValue = value; }))
+      .addButton((button) => button.setButtonText('添加').onClick(async () => {
+        const reserved = [...order, ...Object.keys(LEGACY_PROPERTIES), '__proto__', 'constructor', 'prototype'];
+        if (!newName || /[\r\n]/.test(newName) || reserved.some((name) => name.toLowerCase() === newName.toLowerCase())) {
+          new Notice('请输入未使用的有效属性名称。');
+          return;
+        }
+        settings.extraProperties = [...settings.extraProperties, { name: newName, value: parsePropertyDefault(newValue) }];
+        settings.propertyOrder = [...order, newName];
+        await saveAndRender();
+      }));
+  }
+}
+
+module.exports = class InkTracePlugin extends Plugin {
+  async onload() {
+    const stored = await this.loadData() || {};
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
+    if (!Object.hasOwn(TIMELINE_THEMES, this.settings.timelineTheme)) this.settings.timelineTheme = DEFAULT_SETTINGS.timelineTheme;
+    if (stored.settings?.excludedFiles === undefined) {
+      this.settings.excludedFolders = String(this.settings.excludedFolders || '').split(/[,\r\n]+/).map((path) => path.trim()).filter(Boolean).join('\n');
+    }
+    this.settings.previousDateFormats = Array.isArray(this.settings.previousDateFormats) ? this.settings.previousDateFormats : [];
+    if (!isValidDateFormat(this.settings.dateFormat, this.settings.dateWeekdayLanguage)) this.settings.dateFormat = DEFAULT_DATE_FORMAT;
+    this.settings.extraProperties = (Array.isArray(this.settings.extraProperties) ? this.settings.extraProperties : DEFAULT_EXTRA_PROPERTIES)
+      .map((property) => ({ ...property }));
+    this.settings.propertyOrder = this.getPropertyOrder();
+    this.data = { version: 1, sessions: Array.isArray(stored.sessions) ? stored.sessions : [] };
+    this.data.sessions = this.data.sessions.map((session) => {
+      if (session.end) return session;
+      const end = new Date(new Date(session.lastActivityAt || session.start).getTime() + this.settings.idleTimeoutMinutes * 60000);
+      return { ...session, end: end.toISOString() };
+    });
+    if (!Array.isArray(this.data.sessions)) this.data.sessions = [];
+    this.openSessions = new Map();
+    this.timers = new Map();
+    this.timelineViews = new Set();
+    this.snapshotTimes = new Map();
+    this.suppressedPaths = new Set();
+    this.lastBodyByPath = new Map();
+    this.noteDates = new WeakMap();
+    this.excludedHeatmapDates = new WeakMap();
+    this.summaryFileTags = new WeakMap();
+    this.heatmapMetadataActivity = null;
+    this.completedBeforeCache = new WeakSet();
+    this.lastCompletionState = new WeakMap();
+    this.completionWrites = new WeakSet();
+    this.saveTimer = null;
+    this.viewRefreshTimer = null;
+    this.frontmatterWriteQueue = Promise.resolve();
+    if (Platform.isDesktop) {
+      this.statusItem = this.addStatusBarItem();
+      this.statusItem.addClass('inktrace-status');
+      this.statusIcon = this.statusItem.createSpan({ cls: 'inktrace-status-icon' });
+      setIcon(this.statusIcon, 'clock-3');
+      this.statusProgress = this.statusItem.createSpan({
+        cls: 'inktrace-status-progress',
+        attr: { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': '剩余空闲时间' }
+      });
+      this.statusProgressFill = this.statusProgress.createSpan({ cls: 'inktrace-status-progress-fill' });
+      this.statusText = this.statusItem.createSpan();
+    }
+    this.registerInterval(window.setInterval(() => this.updateCountdowns(), 1000));
+
+    this.registerView(VIEW_TYPE_INKTRACE, (leaf) => new InkTraceView(leaf, this));
+    this.addRibbonIcon('clock-3', '打开 InkTrace 时间线', () => this.activateView());
+    this.addCommand({
+      id: 'open-timeline',
+      name: '打开 InkTrace 时间线',
+      callback: () => this.activateView()
+    });
+    this.addCommand({
+      id: 'mark-current-note-complete',
+      name: '标记当前笔记已完成',
+      checkCallback: (checking) => {
+        const file = this.getActiveMarkdownFile();
+        if (!file || this.isExcluded(file.path)) return false;
+        if (!checking) this.markComplete(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'export-data',
+      name: '导出 InkTrace 写作数据',
+      callback: () => this.exportData()
+    });
+    this.addCommand({
+      id: 'initialize-note-properties',
+      name: '初始化当前笔记属性',
+      checkCallback: (checking) => {
+        const file = this.getActiveMarkdownFile();
+        if (!file || this.isExcluded(file.path)) return false;
+        if (!checking) void this.initializeNoteProperties(file);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: 'initialize-all-note-properties',
+      name: '初始化所有笔记属性',
+      callback: () => this.initializeAllNoteProperties()
+    });
+    this.addSettingTab(new InkTraceSettingTab(this.app, this));
+
+    this.registerEvent(this.app.workspace.on('editor-change', (editor, info) => {
+      const file = info?.file || this.getActiveMarkdownFile();
+      if (!isMarkdownFile(file)) return;
+      const content = editor?.getValue?.();
+      if (typeof content === 'string') {
+        const body = stripFrontmatter(content);
+        const previousBody = this.lastBodyByPath.get(file.path);
+        this.lastBodyByPath.set(file.path, body);
+        if (previousBody !== undefined && previousBody === body) return;
+      }
+      if (!this.settings.trackingEnabled || this.isExcluded(file.path) || this.suppressedPaths.has(file.path)) return;
+      this.recordEdit(file, editor);
+    }));
+
+    this.registerEvent(this.app.workspace.on('layout-change', () => this.refreshViews()));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
+      const view = leaf?.view;
+      if (view instanceof MarkdownView && view.file && view.editor) {
+        this.lastBodyByPath.set(view.file.path, stripFrontmatter(view.editor.getValue()));
+      }
+      this.updateStatusCountdown();
+    }));
+    this.registerEvent(this.app.workspace.on('file-open', (file) => {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view?.file && view.file === file && view.editor) this.lastBodyByPath.set(file.path, stripFrontmatter(view.editor.getValue()));
+      this.updateStatusCountdown();
+    }));
+    this.registerEvent(this.app.metadataCache.on('changed', (file, _data, cache) => {
+      let overviewChanged = false;
+      if (isMarkdownFile(file)) {
+        const tracksHeatmap = this.heatmapMetadataActivity && !this.isExcluded(file.path);
+        const tracksSummary = this.summaryFileTags.has(file) && this.includesInVaultSummary(file.path);
+        if (tracksHeatmap || tracksSummary) {
+          const oldDates = this.noteDates.get(file);
+          const newDates = this.getNoteDates(file, cache?.frontmatter);
+          const createdChanged = oldDates?.created !== newDates.created;
+          const heatmapChanged = tracksHeatmap && (createdChanged || oldDates?.modified !== newDates.modified);
+          if (heatmapChanged) this.heatmapMetadataActivity = null;
+          overviewChanged = heatmapChanged || (tracksSummary &&
+            (createdChanged || this.summaryFileTags.get(file) !== this.getSummaryTags(cache).join('\n')));
+        }
+      }
+      const completed = isNoteCompleted(cache?.frontmatter);
+      if (this.completedBeforeCache.has(file)) {
+        if (!completed) {
+          if (overviewChanged) this.refreshOverviewViews();
+          return;
+        }
+        this.completedBeforeCache.delete(file);
+      }
+      if (this.lastCompletionState.has(file) && this.lastCompletionState.get(file) !== completed) {
+        this.lastCompletionState.set(file, completed);
+        if (!this.isExcluded(file.path)) {
+          this.refreshViews();
+          return;
+        }
+      }
+      if (overviewChanged) this.refreshOverviewViews();
+    }));
+    this.registerEvent(this.app.vault.on('modify', (file) => {
+      if (!this.heatmapMetadataActivity || !this.settings.includeExcludedInHeatmap ||
+        !isMarkdownFile(file) || !this.isExcluded(file.path)) return;
+      const previous = this.excludedHeatmapDates.get(file);
+      const current = this.getFileSystemDates(file);
+      if (previous?.created === current.created && previous?.modified === current.modified) return;
+      this.heatmapMetadataActivity = null;
+      this.refreshOverviewViews();
+    }));
+    for (const event of ['create', 'delete']) this.registerEvent(this.app.vault.on(event, (file) => {
+      if (!isMarkdownFile(file) && !(file instanceof TFolder)) return;
+      if (this.includesInHeatmap(file.path)) this.heatmapMetadataActivity = null;
+      this.refreshOverviewViews();
+    }));
+    this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+      for (const session of this.data.sessions) {
+        if (session.filePath === oldPath) session.filePath = file.path;
+      }
+      const openSession = this.openSessions.get(oldPath);
+      if (openSession) {
+        this.openSessions.delete(oldPath);
+        openSession.filePath = file.path;
+        this.openSessions.set(file.path, openSession);
+        window.clearTimeout(this.timers.get(oldPath));
+        this.timers.delete(oldPath);
+        this.scheduleFinalize(file.path);
+      }
+      this.scheduleSave();
+      this.applyExclusions();
+    }));
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file && view.editor) {
+        this.lastBodyByPath.set(view.file.path, stripFrontmatter(view.editor.getValue()));
+      }
+    });
+    this.app.workspace.onLayoutReady(() => { if (this.settings.writeFrontmatter) void this.migrateLegacyProperties(); });
+    this.updateStatusCountdown();
+  }
+
+  async onunload() {
+    this.unloading = true;
+    this.snapshotModal?.close();
+    this.timelineModal?.close();
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE_INKTRACE);
+    for (const filePath of Array.from(this.openSessions.keys())) this.finalizeSession(filePath, new Date());
+    if (this.bulkInitialization) await this.bulkInitialization;
+    await this.frontmatterWriteQueue;
+    if (this.saveTimer) window.clearTimeout(this.saveTimer);
+    if (this.viewRefreshTimer) window.clearTimeout(this.viewRefreshTimer);
+    await this.persistData();
+    this.timelineViews.clear();
+  }
+
+  async persistData() {
+    await this.saveData({
+      version: 1,
+      settings: this.settings,
+      sessions: this.data.sessions
+    });
+  }
+
+  async saveSettings() {
+    await this.persistData();
+  }
+
+  getPropertyOrder() {
+    const names = [...WRITING_PROPERTIES, ...this.settings.extraProperties.map((property) => property.name)];
+    const order = Array.isArray(this.settings.propertyOrder) ? this.settings.propertyOrder : DEFAULT_PROPERTY_ORDER;
+    return [...new Set([...order.filter((name) => names.includes(name)), ...names])];
+  }
+
+  async migrateLegacyProperties() {
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (this.isExcluded(file.path)) continue;
+      const properties = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!properties) continue;
+      if (Object.keys(LEGACY_PROPERTIES).some((name) => hasProperty(properties, name))) {
+        await this.initializeNoteProperties(file, false);
+      } else if (this.isTrackedPropertySet(properties) && this.needsDateNormalization(properties)) {
+        const operation = this.frontmatterWriteQueue.then(() => this.normalizeNoteDates(file));
+        this.frontmatterWriteQueue = operation.catch((error) => console.error('InkTrace date normalization failed', error));
+        await this.frontmatterWriteQueue;
+      }
+    }
+  }
+
+  isTrackedPropertySet(properties) {
+    return ['writing time', 'writing sessions', 'writing status', 'date completed'].some((name) => hasProperty(properties, name));
+  }
+
+  needsDateNormalization(properties, previousFormat) {
+    return DATE_PROPERTIES.some((name) => hasProperty(properties, name)
+      && normalizePropertyDate(properties[name], this.settings, previousFormat) !== properties[name]);
+  }
+
+  normalizeDates(properties, previousFormat) {
+    for (const name of DATE_PROPERTIES) {
+      if (hasProperty(properties, name)) properties[name] = normalizePropertyDate(properties[name], this.settings, previousFormat);
+    }
+  }
+
+  async normalizeNoteDates(file, previousFormat) {
+    const path = file.path;
+    if (this.isExcluded(path)) return;
+    this.suppressedPaths.add(path);
+    try {
+      await this.app.fileManager.processFrontMatter(file, (properties) => this.normalizeDates(properties, previousFormat));
+    } finally {
+      this.suppressedPaths.delete(path);
+    }
+  }
+
+  async applyDateFormat(format, locale) {
+    const operation = this.frontmatterWriteQueue.then(async () => {
+      const previousFormat = this.settings.dateFormat;
+      this.settings.previousDateFormats = [...new Set([previousFormat, ...this.settings.previousDateFormats])];
+      this.settings.dateFormat = format;
+      this.settings.dateWeekdayLanguage = locale;
+      this.heatmapMetadataActivity = null;
+      await this.saveSettings();
+      let changed = 0;
+      let failed = 0;
+      for (const file of this.app.vault.getMarkdownFiles()) {
+        if (this.isExcluded(file.path)) continue;
+        const properties = this.app.metadataCache.getFileCache(file)?.frontmatter;
+        if (!properties || !this.isTrackedPropertySet(properties) || !this.needsDateNormalization(properties, previousFormat)) continue;
+        try { await this.normalizeNoteDates(file, previousFormat); changed++; }
+        catch (error) { failed++; console.error('InkTrace date normalization failed', file.path, error); }
+      }
+      new Notice(`日期格式已应用：${changed} 篇${failed ? `，${failed} 篇失败` : ''}`);
+      this.refreshOverviewViews();
+    });
+    this.frontmatterWriteQueue = operation.catch((error) => console.error('InkTrace date format update failed', error));
+    await operation;
+  }
+
+  queuePropertyWrite(file, options = {}) {
+    const operation = this.frontmatterWriteQueue.then(() => this.updateNoteProperties(file, options));
+    this.frontmatterWriteQueue = operation.catch((error) => console.error('InkTrace frontmatter update failed', error));
+    return operation;
+  }
+
+  async initializeNoteProperties(file, notify = true) {
+    if (this.isExcluded(file.path)) {
+      if (notify) new Notice(`已跳过排除的笔记：${file.basename}`);
+      return;
+    }
+    try {
+      const moved = await this.queuePropertyWrite(file, { moveTags: notify && this.settings.moveInlineTags });
+      if (notify) new Notice(`已初始化属性：${file.basename}${moved ? `，迁移 ${moved} 个正文标签` : ''}`);
+    } catch (error) {
+      if (notify) new Notice(`属性初始化失败：${file.basename}。${error.message || error}`);
+    }
+  }
+
+  async initializeAllNoteProperties() {
+    if (this.bulkInitialization) {
+      new Notice('正在初始化笔记，请等待当前操作结束。');
+      return this.bulkInitialization;
+    }
+    const files = this.app.vault.getMarkdownFiles();
+    const report = { initialized: 0, skipped: 0, movedTags: 0, failed: [], remaining: 0 };
+    const progress = new Notice(`正在初始化笔记 0/${files.length}`, 0);
+    const operation = (async () => {
+      for (const [index, file] of files.entries()) {
+        if (this.unloading) {
+          report.remaining = files.length - index;
+          break;
+        }
+        if (this.isExcluded(file.path)) {
+          report.skipped++;
+        } else {
+          try {
+            report.movedTags += await this.queuePropertyWrite(file, { moveTags: this.settings.moveInlineTags });
+            report.initialized++;
+          } catch (error) {
+            if (this.isExcluded(file.path)) report.skipped++;
+            else report.failed.push({ path: file.path, error: String(error.message || error) });
+          }
+        }
+        progress.setMessage(`正在初始化笔记 ${index + 1}/${files.length} · 已跳过 ${report.skipped} 篇`);
+      }
+      return report;
+    })();
+    this.bulkInitialization = operation;
+    try {
+      await operation;
+      const failures = report.failed.slice(0, 3).map(({ path }) => path).join('、');
+      new Notice(`初始化完成：${report.initialized} 篇，跳过 ${report.skipped} 篇，迁移 ${report.movedTags} 个正文标签，失败 ${report.failed.length} 篇${failures ? `（${failures}）` : ''}${report.remaining ? `，剩余 ${report.remaining} 篇` : ''}`, 10000);
+      if (report.failed.length) console.error('InkTrace 批量初始化失败的笔记', report.failed);
+      return report;
+    } finally {
+      progress.hide();
+      this.bulkInitialization = null;
+    }
+  }
+
+  async updateNoteProperties(file, { updateSummary = false, markComplete = false, moveTags = false } = {}) {
+    const path = file.path;
+    if (this.isExcluded(path)) throw new Error('此笔记已被排除。');
+    const stat = await this.app.vault.adapter.stat(path);
+    if (!stat || stat.type !== 'file') throw new Error('无法读取文件的创建与修改时间。');
+    const sessions = this.data.sessions.filter((session) => session.filePath === path);
+    const last = sessions.reduce((latest, session) => !latest || Date.parse(session.lastActivityAt) > Date.parse(latest.lastActivityAt) ? session : latest, null);
+    const totalSeconds = sessions.reduce((total, session) => total + session.activeSeconds, 0);
+    const defaults = {
+      'date created': formatPropertyDate(stat.ctime, this.settings),
+      'date modified': formatPropertyDate(stat.mtime, this.settings),
+      'date completed': null,
+      'writing time': formatTotalTime(totalSeconds),
+      'writing sessions': sessions.length,
+      'writing status': null
+    };
+    const update = (properties) => {
+      if (this.isExcluded(file.path)) throw new Error('此笔记已被排除。');
+      migratePropertyNames(properties);
+      this.normalizeDates(properties);
+      for (const [name, value] of Object.entries(defaults)) {
+        if (!hasProperty(properties, name) || (value !== null && (properties[name] === null || properties[name] === ''))) {
+          properties[name] = value;
+        }
+      }
+      for (const { name, value } of this.settings.extraProperties) {
+        if (!hasProperty(properties, name)) properties[name] = JSON.parse(JSON.stringify(value));
+      }
+      if (updateSummary && last) {
+        properties['date modified'] = formatPropertyDate(last.lastActivityAt, this.settings);
+        properties['writing time'] = defaults['writing time'];
+        properties['writing sessions'] = sessions.length;
+      }
+      if (markComplete) {
+        properties['writing status'] = 'done';
+        properties['date completed'] = formatPropertyDate(new Date(), this.settings);
+      }
+      const keys = [...new Set([...this.getPropertyOrder(), ...Object.keys(properties)])];
+      const ordered = keys.filter((name) => hasProperty(properties, name)).map((name) => [name, properties[name]]);
+      for (const name of Object.keys(properties)) delete properties[name];
+      for (const [name, value] of ordered) Object.defineProperty(properties, name, { value, enumerable: true, writable: true, configurable: true });
+    };
+    this.suppressedPaths.add(path);
+    try {
+      if (moveTags) return await this.moveInlineTagsToProperties(file, update);
+      await this.app.fileManager.processFrontMatter(file, update);
+      return 0;
+    } finally {
+      this.suppressedPaths.delete(path);
+    }
+  }
+
+  async getCurrentTagMetadata(file, source) {
+    const cache = this.app.metadataCache;
+    const bytes = new TextEncoder().encode(source);
+    const parsed = await cache.computeMetadataAsync?.(bytes.buffer);
+    if (parsed) return parsed;
+    // A cached parse is safe only when it describes these exact bytes.
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    const metadata = cache.getFileCache(file);
+    if (metadata && cache.fileCache?.[file.path]?.hash === hex) return metadata;
+    throw new Error('无法确认当前正文的标签位置，请保存笔记后重试。');
+  }
+
+  async moveInlineTagsToProperties(file, updateProperties) {
+    const views = this.app.workspace.getLeavesOfType('markdown').map((leaf) => leaf.view)
+      .filter((view) => view instanceof MarkdownView && view.file === file && view.editor);
+    for (const view of views) await view.save?.();
+    const source = await this.app.vault.read(file);
+    const metadata = await this.getCurrentTagMetadata(file, source);
+    const tags = metadata.tags || [];
+    if (!tags.length) {
+      await this.app.fileManager.processFrontMatter(file, updateProperties);
+      return 0;
+    }
+    const frontmatterEnd = metadata.frontmatterPosition?.end.offset || 0;
+    let properties = {};
+    if (frontmatterEnd) {
+      const header = source.slice(0, frontmatterEnd).match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*$/m);
+      if (!header) throw new Error('无法确认 YAML 边界，已保留正文标签。');
+      properties = parseYaml(header[1]) ?? {};
+      if (typeof properties !== 'object' || Array.isArray(properties)) throw new Error('笔记 YAML 不是属性映射。');
+    }
+    let existing = properties.tags;
+    if (existing == null) existing = [];
+    else if (typeof existing === 'string') existing = existing.split(/[,\s]+/).filter(Boolean);
+    else if (!Array.isArray(existing)) throw new Error('现有 tags 属性无法安全合并。');
+    const combined = [...existing];
+    const seen = new Set(combined.map((tag) => String(tag).replace(/^#/, '').toLowerCase()));
+    let body = source.slice(frontmatterEnd);
+    for (const tag of [...tags].sort((a, b) => b.position.start.offset - a.position.start.offset)) {
+      const start = tag.position.start.offset;
+      const end = tag.position.end.offset;
+      if (start < frontmatterEnd || source.slice(start, end) !== tag.tag) throw new Error('标签位置与正文不一致，已保留原文。');
+      body = body.slice(0, start - frontmatterEnd) + body.slice(end - frontmatterEnd);
+    }
+    for (const { tag } of tags) {
+      const name = tag.slice(1);
+      if (!seen.has(name.toLowerCase())) {
+        combined.push(name);
+        seen.add(name.toLowerCase());
+      }
+    }
+    properties.tags = combined;
+    updateProperties(properties);
+    const eol = source.includes('\r\n') ? '\r\n' : '\n';
+    const yaml = stringifyYaml(properties).trimEnd().replace(/\r?\n/g, eol);
+    const bom = source.startsWith('\uFEFF') ? '\uFEFF' : '';
+    if (!frontmatterEnd && bom) body = body.slice(1);
+    const result = `${bom}---${eol}${yaml}${eol}---${frontmatterEnd ? '' : eol}${body}`;
+    const baseline = stripFrontmatter(result);
+    try {
+      await this.app.vault.process(file, (current) => {
+        if (this.isExcluded(file.path)) throw new Error('此笔记已被排除。');
+        if (current !== source || views.some((view) => view.editor.getValue().replace(/\r\n/g, '\n') !== source.replace(/\r\n/g, '\n'))) {
+          throw new Error('扫描期间笔记发生变化，请重新初始化。');
+        }
+        this.lastBodyByPath.set(file.path, baseline);
+        return result;
+      });
+    } catch (error) {
+      if (this.lastBodyByPath.get(file.path) === baseline) this.lastBodyByPath.set(file.path, stripFrontmatter(source));
+      throw error;
+    }
+    return tags.length;
+  }
+
+  async activateView() {
+    if (this.settings.timelinePlacement === 'modal') {
+      if (!this.timelineModal) {
+        this.timelineModal = new InkTraceModal(this);
+        this.timelineModal.open();
+      }
+      return;
+    }
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_INKTRACE);
+    let leaf = leaves.find((entry) => entry.getRoot() !== this.app.workspace.rootSplit);
+    if (!leaf) {
+      leaf = this.app.workspace.getRightLeaf(false);
+      if (!leaf) return;
+      await leaf.setViewState({ type: VIEW_TYPE_INKTRACE, active: true });
+    }
+    this.app.workspace.revealLeaf(leaf);
+  }
+
+  async openTimelineTab(source) {
+    const workspace = this.app.workspace;
+    const leaf = workspace.getLeaf('tab');
+    await leaf.setViewState({ type: VIEW_TYPE_INKTRACE, active: true });
+    await workspace.revealLeaf(leaf);
+    if (this.timelineModal?.timeline === source) this.timelineModal.close();
+  }
+
+  getActiveMarkdownFile() {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    return view?.file || null;
+  }
+
+  getRemainingTime(session) {
+    const timeout = this.settings.idleTimeoutMinutes * 60000;
+    return Math.min(timeout, Math.max(0, Date.parse(session.lastActivityAt) + timeout - Date.now()));
+  }
+
+  getFileRecovery() {
+    const core = this.app.internalPlugins?.getPluginById?.('file-recovery');
+    return core?.enabled ? core.instance : null;
+  }
+
+  async readSnapshots(path) {
+    const recovery = this.getFileRecovery();
+    if (!recovery?.db) throw new Error('File Recovery is unavailable');
+    // Obsidian's internal IndexedDB schema, verified on desktop 1.15.1.
+    const store = recovery.db.transaction('backups', 'readonly').store;
+    const rows = await store.index('path').getAll(path);
+    return rows.filter((row) => Number.isFinite(row.ts) && typeof row.data === 'string');
+  }
+
+  getSnapshotTimes(path) {
+    if (!this.getFileRecovery()?.db) return Promise.resolve(null);
+    const now = Date.now();
+    const cached = this.snapshotTimes.get(path);
+    if (cached && cached.expires > now) return cached.result;
+    const result = this.readSnapshots(path)
+      .then((rows) => rows.map(({ ts }) => ({ ts })))
+      .catch(() => null);
+    this.snapshotTimes.set(path, { expires: now + 30000, result });
+    return result;
+  }
+
+  matchSnapshots(session, snapshots) {
+    const start = Date.parse(session.start);
+    const lastEdit = Date.parse(session.lastActivityAt || session.start);
+    const interval = Number(this.getFileRecovery()?.options?.intervalMinutes);
+    let end = lastEdit + (Number.isFinite(interval) && interval > 0 ? interval : 5) * 60000;
+    for (const next of this.data.sessions) {
+      if (next.filePath !== session.filePath) continue;
+      const nextStart = Date.parse(next.start);
+      if (nextStart > lastEdit) end = Math.min(end, nextStart - 1);
+    }
+    return snapshots.filter(({ ts }) => ts >= start && ts <= end).sort((a, b) => b.ts - a.ts);
+  }
+
+  openSnapshot(session, showNote) {
+    this.snapshotModal?.close();
+    this.snapshotModal = new InkTraceSnapshotModal(this, session, showNote);
+    this.snapshotModal.open();
+  }
+
+  updateStatusCountdown() {
+    if (!this.statusItem) return;
+    const file = this.app.workspace.getActiveFile();
+    this.statusItem.hidden = !this.settings.showStatusCountdown || !this.settings.trackingEnabled
+      || !isMarkdownFile(file) || this.isExcluded(file.path);
+    if (this.statusItem.hidden) return;
+    const session = this.openSessions.get(file.path);
+    const remaining = session ? this.getRemainingTime(session) : 0;
+    this.statusItem.toggleClass('is-writing', remaining > 0);
+    const progress = this.settings.statusCountdownStyle === 'progress';
+    this.statusProgress.hidden = !progress;
+    this.statusIcon.hidden = progress;
+    const remainingPercent = 100 * remaining / (this.settings.idleTimeoutMinutes * 60000);
+    this.statusProgressFill.style.width = `${remainingPercent}%`;
+    this.statusProgress.setAttribute('aria-valuenow', String(Math.round(remainingPercent)));
+    this.statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
+    const description = remaining > 0 ? `写作 · ${formatCountdown(remaining)} 后暂停` : '写作已暂停';
+    this.statusText.textContent = progress ? formatCountdown(remaining) : description;
+    this.statusItem.title = `${file.basename} · ${description}`;
+  }
+
+  updateCountdowns() {
+    this.updateStatusCountdown();
+    for (const view of this.timelineViews) view.updateCountdowns();
+  }
+
+  isExcluded(path) {
+    const normalized = normalizeExcludedPath(path);
+    const files = excludedPathList(this.settings.excludedFiles).map(normalizeExcludedPath);
+    const folders = excludedPathList(this.settings.excludedFolders).map(normalizeExcludedPath).filter(Boolean);
+    return files.includes(normalized) || folders.some((folder) => normalized === folder || normalized.startsWith(`${folder}/`));
+  }
+
+  applyExclusions() {
+    this.heatmapMetadataActivity = null;
+    for (const [path, session] of this.openSessions) {
+      if (this.isExcluded(path)) this.finalizeSession(path, new Date(session.lastActivityAt));
+    }
+    this.refreshViews();
+  }
+
+  recordEdit(file, editor) {
+    const now = new Date();
+    const filePath = file.path;
+    const timeoutMs = this.settings.idleTimeoutMinutes * 60000;
+    const current = this.openSessions.get(filePath);
+    if (current) {
+      const previous = new Date(current.lastActivityAt).getTime();
+      const delta = now.getTime() - previous;
+      if (delta <= timeoutMs) {
+        current.activeSeconds += Math.max(0, delta / 1000);
+        current.lastActivityAt = now.toISOString();
+        current.editCount += 1;
+      } else {
+        this.finalizeSession(filePath, new Date(previous + timeoutMs));
+        this.startSession(filePath, now);
+      }
+    } else {
+      this.startSession(filePath, now);
+    }
+
+    this.scheduleFinalize(filePath);
+    this.scheduleSave();
+    this.updateStatusCountdown();
+    this.scheduleViewRefresh();
+  }
+
+  startSession(filePath, start) {
+    const session = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      filePath,
+      start: start.toISOString(),
+      end: null,
+      lastActivityAt: start.toISOString(),
+      activeSeconds: 0,
+      editCount: 1
+    };
+    this.data.sessions.push(session);
+    this.openSessions.set(filePath, session);
+  }
+
+  scheduleFinalize(filePath) {
+    if (this.timers.has(filePath)) window.clearTimeout(this.timers.get(filePath));
+    const session = this.openSessions.get(filePath);
+    if (!session) return;
+    const timeout = this.getRemainingTime(session);
+    this.timers.set(filePath, window.setTimeout(() => {
+      const current = this.openSessions.get(filePath);
+      if (!current || current.id !== session.id) return;
+      const end = new Date(new Date(current.lastActivityAt).getTime() + this.settings.idleTimeoutMinutes * 60000);
+      this.finalizeSession(filePath, end);
+      this.scheduleSave();
+      this.refreshViews();
+    }, timeout));
+  }
+
+  finalizeSession(filePath, end = new Date(), duringUnload = false) {
+    const session = this.openSessions.get(filePath);
+    if (!session) return;
+    session.end = end.toISOString();
+    this.openSessions.delete(filePath);
+    if (this.timers.has(filePath)) {
+      window.clearTimeout(this.timers.get(filePath));
+      this.timers.delete(filePath);
+    }
+    if (!duringUnload && this.settings.writeFrontmatter && !this.isExcluded(filePath)) {
+      this.queueFrontmatterSummary(filePath);
+    }
+  }
+
+  queueFrontmatterSummary(filePath) {
+    void this.writeFrontmatterSummary(filePath).catch(() => {});
+  }
+
+  async writeFrontmatterSummary(filePath) {
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    if (!isMarkdownFile(file) || this.isExcluded(filePath)) return;
+    await this.queuePropertyWrite(file, { updateSummary: true });
+  }
+
+  async markComplete(file) {
+    if (this.completionWrites.has(file)) return;
+    this.completionWrites.add(file);
+    try {
+      await this.queuePropertyWrite(file, { markComplete: true });
+      if (!isNoteCompleted(this.app.metadataCache.getFileCache(file)?.frontmatter)) this.completedBeforeCache.add(file);
+      new Notice(`已标记完成：${file.basename}`);
+    } catch (error) {
+      new Notice(`标记完成失败：${file.basename}`);
+    } finally {
+      this.completionWrites.delete(file);
+      this.refreshViews();
+    }
+  }
+
+  scheduleSave() {
+    if (this.saveTimer) return;
+    this.saveTimer = window.setTimeout(async () => {
+      this.saveTimer = null;
+      await this.persistData();
+    }, 1000);
+  }
+
+  getVisibleSessions(days) {
+    const threshold = Date.now() - days * 86400000;
+    return this.data.sessions.filter((session) => !this.isExcluded(session.filePath) && new Date(session.end || session.lastActivityAt).getTime() >= threshold);
+  }
+
+  getFileSystemDates(file) {
+    return {
+      created: parseStoredDate(file.stat.ctime, this.settings)?.format('YYYY-MM-DD') ?? null,
+      modified: parseStoredDate(file.stat.mtime, this.settings)?.format('YYYY-MM-DD') ?? null
+    };
+  }
+
+  getNoteDates(file, frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter) {
+    const properties = frontmatter || {};
+    const createdValues = [properties['date created'], properties.writing_started_at, properties.date_created, file.stat.ctime];
+    const modifiedValues = [properties['date modified'], properties.writing_last_active_at, properties.date_modified, file.stat.mtime];
+    const signature = JSON.stringify([createdValues, modifiedValues, this.settings.dateFormat, this.settings.dateWeekdayLanguage, this.settings.previousDateFormats]);
+    const cached = this.noteDates.get(file);
+    if (cached?.signature === signature) return cached;
+    const firstValidDate = (values) => {
+      for (const value of values) {
+        const date = parseStoredDate(value, this.settings);
+        if (date) return date.format('YYYY-MM-DD');
+      }
+      return null;
+    };
+    const result = { signature, created: firstValidDate(createdValues), modified: firstValidDate(modifiedValues) };
+    this.noteDates.set(file, result);
+    return result;
+  }
+
+  getSummaryTags(cache) {
+    return [...new Set((cache ? getAllTags(cache) || [] : []).map((tag) => tag.toLowerCase()))].sort();
+  }
+
+  includesInVaultSummary(path) {
+    return this.settings.includeExcludedInVaultSummary || !this.isExcluded(path);
+  }
+
+  includesInHeatmap(path) {
+    return this.settings.includeExcludedInHeatmap || !this.isExcluded(path);
+  }
+
+  getVaultSummary() {
+    let firstDate = null;
+    const tags = new Set();
+    const files = this.app.vault.getMarkdownFiles().filter((file) => this.includesInVaultSummary(file.path));
+    for (const file of files) {
+      const { created } = this.getNoteDates(file);
+      if (created && (!firstDate || created < firstDate)) firstDate = created;
+      const fileTags = this.getSummaryTags(this.app.metadataCache.getFileCache(file));
+      this.summaryFileTags.set(file, fileTags.join('\n'));
+      for (const tag of fileTags) tags.add(tag);
+    }
+    return { firstDate, noteCount: files.length, tagCount: tags.size };
+  }
+
+  getHeatmapActivity() {
+    const createDay = () => ({ created: new Set(), edited: new Set(), seconds: 0, sessions: 0 });
+    if (!this.heatmapMetadataActivity) {
+      this.heatmapMetadataActivity = new Map();
+      for (const file of this.app.vault.getMarkdownFiles()) {
+        const excluded = this.isExcluded(file.path);
+        if (excluded && !this.settings.includeExcludedInHeatmap) continue;
+        const dates = excluded ? this.getFileSystemDates(file) : this.getNoteDates(file);
+        if (excluded) this.excludedHeatmapDates.set(file, dates);
+        const { created, modified } = dates;
+        for (const [date, type] of [[created, 'created'], [modified, 'edited']]) {
+          if (!date) continue;
+          if (!this.heatmapMetadataActivity.has(date)) this.heatmapMetadataActivity.set(date, createDay());
+          this.heatmapMetadataActivity.get(date)[type].add(file.path);
+        }
+      }
+    }
+    const activity = new Map(this.heatmapMetadataActivity);
+    const sessionDays = new Set();
+    const getSessionDay = (date) => {
+      if (!sessionDays.has(date)) {
+        const existing = activity.get(date);
+        const day = existing ? { created: new Set(existing.created), edited: new Set(existing.edited), seconds: 0, sessions: 0 } : createDay();
+        activity.set(date, day);
+        sessionDays.add(date);
+      }
+      return activity.get(date);
+    };
+    for (const session of this.data.sessions) {
+      if (this.isExcluded(session.filePath)) continue;
+      const start = Date.parse(session.start);
+      if (!Number.isFinite(start)) continue;
+      const lastEdit = Date.parse(session.lastActivityAt || session.start);
+      const end = Number.isFinite(lastEdit) ? Math.max(start, lastEdit) : start;
+      const activeSeconds = Math.max(0, Number(session.activeSeconds) || 0);
+      const firstDay = Math.floor((start + BEIJING_OFFSET_MS) / DAY_MS) * DAY_MS - BEIJING_OFFSET_MS;
+      for (let dayStart = firstDay; dayStart <= end; dayStart += DAY_MS) {
+        const date = new Date(dayStart + BEIJING_OFFSET_MS).toISOString().slice(0, 10);
+        const day = getSessionDay(date);
+        day.edited.add(session.filePath);
+        day.sessions++;
+        const overlap = Math.max(0, Math.min(end, dayStart + DAY_MS) - Math.max(start, dayStart));
+        day.seconds += end === start ? activeSeconds : activeSeconds * overlap / (end - start);
+      }
+    }
+    return activity;
+  }
+
+  getStats(days) {
+    const sessions = this.getVisibleSessions(days);
+    const notes = new Set(sessions.map((session) => session.filePath));
+    const activeDays = new Set(sessions.map((session) => beijingDateTime(session.start).slice(0, 10)));
+    return {
+      totalSeconds: sessions.reduce((total, session) => total + session.activeSeconds, 0),
+      noteCount: notes.size,
+      sessionCount: sessions.length,
+      activeDays: activeDays.size
+    };
+  }
+
+  getPendingNotes() {
+    const paths = new Set(this.data.sessions.map((session) => session.filePath));
+    const pending = [];
+    for (const path of paths) {
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!isMarkdownFile(file) || this.isExcluded(path)) continue;
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
+      const cachedCompletion = isNoteCompleted(frontmatter);
+      if (cachedCompletion) this.completedBeforeCache.delete(file);
+      const completed = this.completedBeforeCache.has(file) || cachedCompletion;
+      this.lastCompletionState.set(file, completed);
+      if (completed) continue;
+      const sessions = this.data.sessions.filter((session) => session.filePath === path);
+      pending.push({
+        file,
+        lastActivityAt: sessions.reduce((latest, session) => new Date(session.lastActivityAt) > new Date(latest) ? session.lastActivityAt : latest, sessions[0].lastActivityAt),
+        totalSeconds: sessions.reduce((total, session) => total + session.activeSeconds, 0)
+      });
+    }
+    return pending.sort((a, b) => new Date(b.lastActivityAt) - new Date(a.lastActivityAt));
+  }
+
+  refreshViews() {
+    if (this.viewRefreshTimer) {
+      window.clearTimeout(this.viewRefreshTimer);
+      this.viewRefreshTimer = null;
+    }
+    this.updateStatusCountdown();
+    for (const view of this.timelineViews) view.render();
+  }
+
+  scheduleViewRefresh() {
+    if (this.viewRefreshTimer || !this.timelineViews.size) return;
+    this.viewRefreshTimer = window.setTimeout(() => {
+      this.viewRefreshTimer = null;
+      this.refreshViews();
+    }, 250);
+  }
+
+  refreshOverviewViews() {
+    for (const view of this.timelineViews) if (!view.notePath) view.render();
+  }
+
+  async openFile(path) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (isMarkdownFile(file)) {
+      const workspace = this.app.workspace;
+      const leaf = workspace.getLeaf(false);
+      await (leaf.view.getViewType() === VIEW_TYPE_INKTRACE ? workspace.getLeaf('tab') : leaf).openFile(file);
+    }
+  }
+
+  async exportData() {
+    const json = JSON.stringify(this.data, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `inktrace-${new Date().toISOString().slice(0, 10)}.json`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+    new Notice('InkTrace 数据已导出');
+  }
+};
