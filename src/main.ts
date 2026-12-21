@@ -1,4 +1,13 @@
-const { Plugin, PluginSettingTab, Setting, ItemView, Modal, FuzzySuggestModal, Platform, Notice, MarkdownView, TFile, TFolder, setIcon, moment, parseYaml, stringifyYaml, getAllTags } = require('obsidian');
+import { Plugin, PluginSettingTab, Setting, ItemView, Modal, FuzzySuggestModal, Platform, Notice, MarkdownView, TFile, TFolder, setIcon, moment, parseYaml, stringifyYaml, getAllTags } from 'obsidian';
+import type { App, CachedMetadata, TextAreaComponent, TAbstractFile, WorkspaceLeaf } from 'obsidian';
+import type {
+  ExtraProperty, Frontmatter, HeatmapActivity, HeatmapDay, InternalMetadataCache, InternalPluginRegistry,
+  NoteDates, SnapshotTime, WritingSession
+} from './types';
+import {
+  DEFAULT_DATE_FORMAT, beijingDateTime, formatDateTime, formatPropertyDate, isValidDateFormat,
+  normalizePropertyDate, parseStoredDate
+} from './dates';
 
 const VIEW_TYPE_INKTRACE = 'inktrace-timeline-view';
 const LEGACY_PROPERTIES = {
@@ -10,10 +19,9 @@ const LEGACY_PROPERTIES = {
   writing_status: 'writing status'
 };
 const WRITING_PROPERTIES = Object.values(LEGACY_PROPERTIES);
-const DEFAULT_EXTRA_PROPERTIES = [{ name: 'tags', value: [] }, { name: 'aliases', value: [] }];
+const DEFAULT_EXTRA_PROPERTIES: ExtraProperty[] = [{ name: 'tags', value: [] }, { name: 'aliases', value: [] }];
 const DEFAULT_PROPERTY_ORDER = ['date created', 'date modified', 'tags', 'aliases', 'date completed', 'writing time', 'writing sessions', 'writing status'];
 const DATE_PROPERTIES = ['date created', 'date modified', 'date completed'];
-const DEFAULT_DATE_FORMAT = 'YYYY-MM-DD dddd HH:mm:ss';
 const DAY_MS = 86400000;
 const BEIJING_OFFSET_MS = 8 * 3600000;
 const TIMELINE_THEMES = {
@@ -48,74 +56,27 @@ const DEFAULT_SETTINGS = {
   propertyOrder: DEFAULT_PROPERTY_ORDER,
   dateFormat: DEFAULT_DATE_FORMAT,
   dateWeekdayLanguage: 'en',
-  previousDateFormats: [],
+  previousDateFormats: [] as string[],
   moveInlineTags: true
 };
 
-function beijingDateTime(value) {
-  const date = value instanceof Date ? value : new Date(value);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-  }).formatToParts(date);
-  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`;
-}
+type InkTraceSettings = typeof DEFAULT_SETTINGS & { ganttZoom?: Record<number, { scale: number; center: number }> };
+type StoredData = { version?: number; settings?: Partial<InkTraceSettings>; sessions?: WritingSession[] };
+type ScrollPosition = number | 'end';
+type OpenNote = (path: string, newTab?: boolean) => Promise<void>;
+type SnapshotMarkers = Map<string, { session: WritingSession; button: HTMLElement }[]>;
+type HeatmapMetric = { name: string; label: string; value: (day: HeatmapDay) => number };
+type HeatmapCalendar = { scroll: HTMLDivElement; updateActivity: (activity: HeatmapActivity) => void };
+type BulkInitializationReport = { initialized: number; skipped: number; movedTags: number; failed: { path: string; error: string }[]; remaining: number };
+type PropertyWriteOptions = { updateSummary?: boolean; markComplete?: boolean; moveTags?: boolean };
 
-function formatPropertyDate(value, settings) {
-  return moment(value).utcOffset(480).locale(settings.dateWeekdayLanguage).format(settings.dateFormat);
-}
-
-function parsePropertyDate(value, format, locale) {
-  const hasOffset = /Z/.test(format.replace(/\[[^\]]*\]/g, ''));
-  return hasOffset ? moment.parseZone(value, format, locale, true).utcOffset(480)
-    : moment.utc(value, format, locale, true).utcOffset(480, true);
-}
-
-function parseStoredDate(value, settings, previousFormat) {
-  if (value == null || value === '') return null;
-  if (value instanceof Date || typeof value === 'number') {
-    const date = moment(value).utcOffset(480);
-    return date.isValid() ? date : null;
-  }
-  if (typeof value !== 'string') return null;
-  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) && moment.parseZone(value, moment.ISO_8601, true);
-  if (zoned && zoned.isValid()) return zoned.utcOffset(480);
-  const formats = [...new Set([previousFormat, settings.dateFormat, DEFAULT_DATE_FORMAT,
-    'YYYY 年 MM 月 DD 日 dddd，HH:mm:ss',
-    'YYYY-MM-DD HH:mm:ss', 'YYYY-MM-DD dddd HH:mm', 'YYYY-MM-DD HH:mm', 'YYYY-MM-DD dddd',
-    'YYYY-MM-DD', ...settings.previousDateFormats].filter(Boolean))];
-  for (const format of formats) {
-    for (const locale of [settings.dateWeekdayLanguage, 'en', 'zh-cn']) {
-      const date = parsePropertyDate(value, format, locale);
-      if (date.isValid()) return date;
-    }
-  }
-  const iso = moment.utc(value, moment.ISO_8601, true);
-  return iso.isValid() ? iso.utcOffset(480, true) : null;
-}
-
-function normalizePropertyDate(value, settings, previousFormat) {
-  const date = parseStoredDate(value, settings, previousFormat);
-  return date ? formatPropertyDate(date, settings) : value;
-}
-
-function isValidDateFormat(format, locale) {
-  return ['2023-04-05T01:02:03Z', '2026-12-20T13:26:58Z'].every((value) => {
-    const sample = moment.utc(value).utcOffset(480, true).locale(locale);
-    const parsed = parsePropertyDate(sample.format(format), format, locale);
-    return parsed.isValid() && parsed.valueOf() === sample.valueOf();
-  });
-}
-
-function stripFrontmatter(content) {
+function stripFrontmatter(content: string) {
   return String(content || '').replace(/\r\n/g, '\n')
     .replace(/^\uFEFF?---[ \t]*\n(?:[\s\S]*?\n)?---[ \t]*(?:\n|$)/, '')
     .replace(/^\n+|\n+$/g, '');
 }
 
-function formatDuration(seconds) {
+function formatDuration(seconds: number) {
   const totalSeconds = Math.round(seconds);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor(totalSeconds / 60) % 60;
@@ -124,33 +85,28 @@ function formatDuration(seconds) {
     (remainder || !totalSeconds) && `${remainder} 秒`].filter(Boolean).join(' ');
 }
 
-function formatDateTime(iso) {
-  if (!iso) return '—';
-  return beijingDateTime(iso);
-}
-
-function formatSessionDuration(session) {
+function formatSessionDuration(session: WritingSession) {
   if (session.activeSeconds === 0 && session.editCount === 1) return '瞬时编辑';
   if (session.activeSeconds < 1) return '< 1 秒';
   return formatDuration(session.activeSeconds);
 }
 
-function formatTotalTime(seconds) {
+function formatTotalTime(seconds: number) {
   const total = Math.max(0, Math.round(seconds));
   return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
     .map((part) => String(part).padStart(2, '0')).join(':');
 }
 
-function hasProperty(properties, name) {
+function hasProperty(properties: object, name: string) {
   return Object.prototype.hasOwnProperty.call(properties, name);
 }
 
-function parsePropertyDefault(text) {
+function parsePropertyDefault(text: string): unknown {
   if (!text.trim()) return null;
   try { return JSON.parse(text); } catch { return text; }
 }
 
-function migratePropertyNames(properties) {
+function migratePropertyNames(properties: Frontmatter) {
   for (const [oldName, newName] of Object.entries(LEGACY_PROPERTIES)) {
     if (!hasProperty(properties, oldName)) continue;
     if (!hasProperty(properties, newName) || properties[newName] === null || properties[newName] === '') {
@@ -162,36 +118,39 @@ function migratePropertyNames(properties) {
   }
 }
 
-function formatCountdown(milliseconds) {
+function formatCountdown(milliseconds: number) {
   const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
-function isMarkdownFile(file) {
+function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === 'md';
 }
 
-function noteName(path) {
-  return path.split('/').pop().replace(/\.md$/i, '');
+function noteName(path: string) {
+  return (path.split('/').pop() ?? '').replace(/\.md$/i, '');
 }
 
-function isNoteCompleted(properties) {
+function isNoteCompleted(properties?: Frontmatter) {
   return properties?.['writing status'] === 'done' || properties?.writing_status === 'done' || properties?.status === 'done';
 }
 
-function normalizeExcludedPath(path) {
+function normalizeExcludedPath(path: string) {
   const normalized = String(path).trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
   return Platform.isWin ? normalized.toLowerCase() : normalized;
 }
 
-function excludedPathList(value) {
+function excludedPathList(value: string) {
   return String(value || '').split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
 }
 
-class InkTracePathPicker extends FuzzySuggestModal {
-  constructor(app, items, onSelect) {
+class InkTracePathPicker extends FuzzySuggestModal<TAbstractFile> {
+  declare items: TAbstractFile[];
+  declare onSelect: (path: string) => void;
+
+  constructor(app: App, items: TAbstractFile[], onSelect: (path: string) => void) {
     super(app);
     this.items = items;
     this.onSelect = onSelect;
@@ -199,14 +158,14 @@ class InkTracePathPicker extends FuzzySuggestModal {
   }
 
   getItems() { return this.items; }
-  getItemText(item) { return item.path; }
-  onChooseItem(item) { this.onSelect(item.path); }
+  getItemText(item: TAbstractFile) { return item.path; }
+  onChooseItem(item: TAbstractFile) { this.onSelect(item.path); }
 }
 
-function renderSnapshotDiff(parent, previous, current) {
+function renderSnapshotDiff(parent: HTMLElement, previous: string, current: string) {
   const before = previous.replace(/\r\n/g, '\n').split('\n');
   const after = current.replace(/\r\n/g, '\n').split('\n');
-  const append = (line, change = '') => parent.createDiv({
+  const append = (line: string, change = '') => parent.createDiv({
     cls: change ? `inktrace-diff-${change}` : '',
     text: `${change === 'added' ? '+' : change === 'removed' ? '−' : ' '} ${line}`
   });
@@ -257,7 +216,11 @@ function renderSnapshotDiff(parent, previous, current) {
 }
 
 class InkTraceSnapshotModal extends Modal {
-  constructor(plugin, session, showNote) {
+  declare plugin: InkTracePlugin;
+  declare session: WritingSession;
+  declare showNote?: () => void;
+
+  constructor(plugin: InkTracePlugin, session: WritingSession, showNote?: () => void) {
     super(plugin.app);
     this.plugin = plugin;
     this.session = session;
@@ -272,7 +235,7 @@ class InkTraceSnapshotModal extends Modal {
     contentEl.createEl('p', { text: `${formatDateTime(session.start)} 至 ${formatDateTime(session.lastActivityAt || session.start)} · ${formatSessionDuration(session)} · ${session.editCount} 次编辑` });
     if (this.showNote) {
       const button = contentEl.createEl('button', { text: '查看此笔记的全部写作区段' });
-      button.addEventListener('click', () => { this.close(); this.showNote(); });
+      button.addEventListener('click', () => { this.close(); this.showNote?.(); });
     }
     const status = contentEl.createEl('p', { text: '正在读取文件恢复快照…' });
     try {
@@ -323,7 +286,10 @@ class InkTraceSnapshotModal extends Modal {
 }
 
 class InkTraceView extends ItemView {
-  constructor(leaf, plugin) {
+  declare plugin: InkTracePlugin;
+  declare timeline?: InkTraceTimeline;
+
+  constructor(leaf: WorkspaceLeaf, plugin: InkTracePlugin) {
     super(leaf);
     this.plugin = plugin;
   }
@@ -351,7 +317,10 @@ class InkTraceView extends ItemView {
 }
 
 class InkTraceModal extends Modal {
-  constructor(plugin) {
+  declare plugin: InkTracePlugin;
+  declare timeline?: InkTraceTimeline;
+
+  constructor(plugin: InkTracePlugin) {
     super(plugin.app);
     this.plugin = plugin;
     this.containerEl.addClass('inktrace-modal-container');
@@ -375,7 +344,30 @@ class InkTraceModal extends Modal {
 }
 
 class InkTraceTimeline {
-  constructor(host, plugin, openFile, showTitle = true) {
+  declare host: HTMLElement;
+  declare plugin: InkTracePlugin;
+  declare openFile: OpenNote;
+  declare showTitle: boolean;
+  declare ganttScrolls: Map<number, ScrollPosition>;
+  declare heatmapScrolls: Map<string, ScrollPosition>;
+  declare overviewScroll: number;
+  declare ganttResize?: ResizeObserver;
+  declare heatmapResize?: ResizeObserver;
+  declare ganttHover?: HTMLDivElement | null;
+  declare heatmapPanel?: { key: string; section: HTMLDivElement; calendar: HeatmapCalendar } | null;
+  declare heatmapMeasuredMax?: number;
+  declare heatmapPeriod?: string;
+  declare heatmapMetric?: string;
+  declare heatmapSelectedDay?: string;
+  declare notePath?: string | null;
+  declare renderedNotePath?: string | null;
+  declare renderedDays?: number;
+  declare renderedHeatmapPeriod?: string;
+  declare revision?: number;
+  declare liveRows: { session: WritingSession; state: HTMLSpanElement; fill: HTMLSpanElement }[];
+  declare sessionColors: Map<string, string>;
+
+  constructor(host: HTMLElement, plugin: InkTracePlugin, openFile: OpenNote, showTitle = true) {
     this.host = host;
     this.plugin = plugin;
     this.openFile = openFile;
@@ -419,13 +411,15 @@ class InkTraceTimeline {
       this.overviewScroll = previousScroll;
       const gantt = this.host.querySelector('.inktrace-gantt-scroll');
       const heatmap = this.host.querySelector('.inktrace-heatmap-scroll');
-      for (const [scroll, positions, key] of [[gantt, this.ganttScrolls, this.renderedDays], [heatmap, this.heatmapScrolls, this.renderedHeatmapPeriod]]) {
-        if (!scroll?.clientWidth) continue;
+      const rememberScroll = <Key extends string | number>(scroll: Element | null, positions: Map<Key, ScrollPosition>, key?: Key) => {
+        if (!scroll?.clientWidth || key === undefined) return;
         const max = scroll.scrollWidth - scroll.clientWidth;
-        if (scroll === heatmap && Math.abs(max - this.heatmapMeasuredMax) > 1) continue;
+        if (scroll === heatmap && Math.abs(max - (this.heatmapMeasuredMax ?? max)) > 1) return;
         if (max <= 1) positions.delete(key);
         else positions.set(key, scroll.scrollLeft >= max - 2 ? 'end' : scroll.scrollLeft);
-      }
+      };
+      rememberScroll(gantt, this.ganttScrolls, this.renderedDays);
+      rememberScroll(heatmap, this.heatmapScrolls, this.renderedHeatmapPeriod);
     }
     const scrollPosition = this.ganttScrolls.get(days);
     const heatmapScroll = this.heatmapScrolls.get(this.heatmapPeriod || 'recent');
@@ -456,7 +450,7 @@ class InkTraceTimeline {
       const noteHeading = container.createDiv({ cls: 'inktrace-detail-heading' });
       noteHeading.createEl('h3', { text: noteName(this.notePath) });
       const open = noteHeading.createEl('button', { text: '打开原笔记' });
-      open.addEventListener('click', () => this.openFile(this.notePath));
+      open.addEventListener('click', () => { if (this.notePath) void this.openFile(this.notePath); });
       this.renderChronology(container, this.plugin.data.sessions.filter((session) => session.filePath === this.notePath), revision);
       this.host.scrollTop = samePage ? previousScroll : 0;
       return;
@@ -509,7 +503,7 @@ class InkTraceTimeline {
     this.host.scrollTop = this.overviewScroll;
   }
 
-  renderVaultSummary(container) {
+  renderVaultSummary(container: HTMLElement) {
     const today = moment().utcOffset(480);
     const { firstDate, noteCount, tagCount } = this.plugin.getVaultSummary();
     const summary = container.createDiv({ cls: 'inktrace-vault-summary' });
@@ -530,13 +524,13 @@ class InkTraceTimeline {
     vault.createSpan({ text: '。' });
   }
 
-  renderHeatmap(container, scrollPosition) {
+  renderHeatmap(container: HTMLElement, scrollPosition?: ScrollPosition) {
     const activity = this.plugin.getHeatmapActivity();
     const today = Date.parse(`${moment().utcOffset(480).format('YYYY-MM-DD')}T00:00:00Z`);
     const currentYear = new Date(today).getUTCFullYear();
     const years = [...new Set([currentYear, ...[...activity.keys()].map((date) => Number(date.slice(0, 4)))])]
       .filter((year) => year <= currentYear).sort((a, b) => b - a);
-    const metrics = [
+    const metrics: HeatmapMetric[] = [
       { name: 'active', label: '活跃笔记', value: (day) => new Set([...day.created, ...day.edited]).size },
       { name: 'created', label: '新增笔记', value: (day) => day.created.size },
       { name: 'edited', label: '编辑笔记', value: (day) => day.edited.size },
@@ -544,7 +538,7 @@ class InkTraceTimeline {
       { name: 'sessions', label: '写作区段', value: (day) => day.sessions }
     ];
     const period = this.heatmapPeriod || 'recent';
-    const recentPeriods = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
+    const recentPeriods: Partial<Record<string, number>> = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
     this.heatmapPeriod = recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
     const metric = metrics.find((entry) => entry.name === this.heatmapMetric) || metrics[0];
     const recentDays = recentPeriods[this.heatmapPeriod];
@@ -580,7 +574,7 @@ class InkTraceTimeline {
     this.renderedHeatmapPeriod = this.heatmapPeriod;
   }
 
-  restoreHeatmapScroll(scroll, position) {
+  restoreHeatmapScroll(scroll: HTMLElement, position?: ScrollPosition) {
     const place = () => { scroll.scrollLeft = typeof position === 'number' ? position : scroll.scrollWidth; };
     place();
     let previousWidth = scroll.clientWidth;
@@ -598,10 +592,10 @@ class InkTraceTimeline {
     this.heatmapResize.observe(scroll);
   }
 
-  renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition) {
-    const empty = { created: new Set(), edited: new Set(), seconds: 0, sessions: 0 };
+  renderHeatmapCalendar(section: HTMLElement, activity: HeatmapActivity, metric: HeatmapMetric, start: number, end: number, scrollPosition?: ScrollPosition): HeatmapCalendar {
+    const empty: HeatmapDay = { created: new Set(), edited: new Set(), seconds: 0, sessions: 0 };
     let currentActivity = activity;
-    const dayAt = (date) => currentActivity.get(date) || empty;
+    const dayAt = (date: string) => currentActivity.get(date) || empty;
     const offset = (new Date(start).getUTCDay() + 6) % 7;
     const days = Math.round((end - start) / DAY_MS) + 1;
     const weeks = Math.ceil((offset + days) / 7);
@@ -616,11 +610,11 @@ class InkTraceTimeline {
     const scroll = calendar.createDiv({ cls: 'inktrace-heatmap-scroll' });
     const grid = scroll.createDiv({ cls: 'inktrace-heatmap-grid', attr: { role: 'group', 'aria-label': `${rangeLabel} · ${metric.label}` } });
     grid.style.setProperty('--inktrace-heatmap-weeks', String(weeks));
-    if (!dates.includes(this.heatmapSelectedDay)) {
+    if (!this.heatmapSelectedDay || !dates.includes(this.heatmapSelectedDay)) {
       this.heatmapSelectedDay = [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
     }
-    let selectedCell;
-    const cells = new Map();
+    let selectedCell: HTMLButtonElement | undefined;
+    const cells = new Map<string, HTMLButtonElement>();
     const months = new Map();
     for (const [index, date] of dates.entries()) {
       const weekday = (offset + index) % 7;
@@ -646,7 +640,8 @@ class InkTraceTimeline {
     for (let level = 0; level <= 4; level++) legend.createSpan({ cls: 'inktrace-heatmap-swatch', attr: { 'data-level': String(level) } });
     legend.createSpan({ text: '多' });
     const detail = section.createDiv({ cls: 'inktrace-heatmap-detail', attr: { 'aria-live': 'polite' } });
-    const showDay = (date) => {
+    const showDay = (date?: string) => {
+      if (!date) return;
       const day = dayAt(date);
       const notes = [...new Set([...day.created, ...day.edited])];
       detail.empty();
@@ -673,8 +668,8 @@ class InkTraceTimeline {
         button.addEventListener('click', () => this.openFile(path, true));
       }
     };
-    let displayedActivity = null;
-    const updateActivity = (nextActivity) => {
+    let displayedActivity: HeatmapActivity | null = null;
+    const updateActivity = (nextActivity: HeatmapActivity) => {
       const previous = displayedActivity;
       const previousMaximum = maximumValue;
       currentActivity = nextActivity;
@@ -696,31 +691,36 @@ class InkTraceTimeline {
       showDay(this.heatmapSelectedDay);
     };
     grid.addEventListener('mouseover', (event) => {
-      const cell = event.target.closest('.inktrace-heatmap-cell');
+      const cell = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.inktrace-heatmap-cell');
       if (cell) showDay(cell.dataset.date);
     });
     grid.addEventListener('mouseleave', () => showDay(this.heatmapSelectedDay));
     grid.addEventListener('focusin', (event) => {
-      if (event.target.dataset.date) showDay(event.target.dataset.date);
+      const date = (event.target as HTMLElement | null)?.dataset?.date;
+      if (date) showDay(date);
     });
-    const selectDay = (cell) => {
+    const selectDay = (cell: HTMLButtonElement) => {
+      const date = cell.dataset.date;
+      if (!date) return;
       selectedCell?.setAttribute('aria-pressed', 'false');
       if (selectedCell) selectedCell.tabIndex = -1;
-      this.heatmapSelectedDay = cell.dataset.date;
-      selectedCell = cells.get(this.heatmapSelectedDay);
+      this.heatmapSelectedDay = date;
+      selectedCell = cells.get(date);
       selectedCell?.setAttribute('aria-pressed', 'true');
       if (selectedCell) selectedCell.tabIndex = 0;
       showDay(this.heatmapSelectedDay);
     };
     grid.addEventListener('click', (event) => {
-      const cell = event.target.closest('.inktrace-heatmap-cell');
+      const cell = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.inktrace-heatmap-cell');
       if (cell) selectDay(cell);
     });
     grid.addEventListener('keydown', (event) => {
-      const movement = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
-      if (movement === undefined || !event.target.dataset.date) return;
+      const movements: Partial<Record<string, number>> = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+      const movement = movements[event.key];
+      const date = (event.target as HTMLElement | null)?.dataset?.date;
+      if (movement === undefined || !date) return;
       event.preventDefault();
-      const index = Math.max(0, Math.min(dates.length - 1, dates.indexOf(event.target.dataset.date) + movement));
+      const index = Math.max(0, Math.min(dates.length - 1, dates.indexOf(date) + movement));
       const cell = cells.get(dates[index]);
       if (cell) { selectDay(cell); cell.focus(); }
     });
@@ -729,7 +729,7 @@ class InkTraceTimeline {
     return { scroll, updateActivity };
   }
 
-  renderGantt(container, sessions, revision, scrollPosition) {
+  renderGantt(container: HTMLElement, sessions: WritingSession[], revision: number, scrollPosition?: ScrollPosition) {
     const rangeEnd = Date.now();
     const days = this.plugin.settings.timelineDays;
     const span = days * 86400000;
@@ -747,11 +747,11 @@ class InkTraceTimeline {
     const plot = chart.createDiv({ cls: 'inktrace-gantt-plot' });
     const grid = plot.createDiv({ cls: 'inktrace-gantt-grid' });
     const offset = 8 * 3600000;
-    const markers = new Map();
-    const entries = [];
+    const markers: SnapshotMarkers = new Map();
+    const entries: { entry: HTMLDivElement; left: number; width: number }[] = [];
     const minimumBarWidth = 5;
     const hideHover = () => { this.ganttHover?.remove(); this.ganttHover = null; };
-    const showHover = (entry, session) => {
+    const showHover = (entry: HTMLElement, session: WritingSession) => {
       hideHover();
       const tooltip = this.ganttHover = this.host.ownerDocument.body.createDiv({
         cls: 'inktrace-gantt-hover', attr: { role: 'tooltip', 'data-inktrace-theme': this.plugin.settings.timelineTheme }
@@ -800,10 +800,11 @@ class InkTraceTimeline {
       entry.addEventListener('mouseleave', hideHover);
       entry.addEventListener('focusin', () => showHover(entry, session));
       entry.addEventListener('focusout', (event) => {
-        if (!entry.contains(event.relatedTarget)) hideHover();
+        if (!entry.contains(event.relatedTarget as Node | null)) hideHover();
       });
-      if (!markers.has(session.filePath)) markers.set(session.filePath, []);
-      markers.get(session.filePath).push({ session, button: entry });
+      const noteMarkers = markers.get(session.filePath) ?? [];
+      noteMarkers.push({ session, button: entry });
+      markers.set(session.filePath, noteMarkers);
     }
     this.renderGanttLegend(legend, plot, markers);
     const stored = this.plugin.settings.ganttZoom?.[days];
@@ -841,7 +842,7 @@ class InkTraceTimeline {
       const margins = parseFloat(style.marginLeft) + parseFloat(style.marginRight);
       const baseWidth = Math.max(120, scroll.clientWidth - margins);
       chart.style.width = `${Math.floor(baseWidth * zoom)}px`;
-      const laneEnds = [];
+      const laneEnds: number[] = [];
       const plotWidth = plot.clientWidth || baseWidth * zoom;
       for (const { entry, left, width } of entries) {
         const start = left / 100 * plotWidth;
@@ -860,8 +861,9 @@ class InkTraceTimeline {
     layout();
     updateZoomLabel();
     const place = () => {
-      scroll.scrollLeft = typeof scrollPosition === 'number' ? scrollPosition : scrollPosition === 'end' || zoom === 1 || !Number.isFinite(stored?.center)
-        ? scroll.scrollWidth : plotOffset() + stored.center * plot.clientWidth - scroll.clientWidth / 2;
+      const center = stored?.center;
+      scroll.scrollLeft = typeof scrollPosition === 'number' ? scrollPosition : scrollPosition === 'end' || zoom === 1 || center === undefined || !Number.isFinite(center)
+        ? scroll.scrollWidth : plotOffset() + center * plot.clientWidth - scroll.clientWidth / 2;
     };
     place();
     let previousWidth = scroll.clientWidth;
@@ -903,12 +905,12 @@ class InkTraceTimeline {
   }
 
   buildSessionColors() {
-    const colors = new Map();
+    const colors = new Map<string, string>();
     const available = new Set([0, 1, 2, 3, 4, 5]);
     for (const path of new Set(this.plugin.data.sessions.map((session) => session.filePath))) {
       if (available.size) {
         let index = 0;
-        for (const character of path) index = (index * 31 + character.codePointAt(0)) % 6;
+        for (const character of path) index = (index * 31 + (character.codePointAt(0) ?? 0)) % 6;
         while (!available.has(index)) index = (index + 1) % 6;
         available.delete(index);
         colors.set(path, `var(--inktrace-color-${index})`);
@@ -920,16 +922,16 @@ class InkTraceTimeline {
     return colors;
   }
 
-  setSessionColor(element, path) {
+  setSessionColor(element: HTMLElement, path: string) {
     element.style.setProperty('--inktrace-session-color', this.sessionColors.get(path) || 'var(--interactive-accent)');
   }
 
-  renderGanttLegend(legend, plot, markers) {
+  renderGanttLegend(legend: HTMLElement, plot: HTMLElement, markers: SnapshotMarkers) {
     if (!markers.size) { legend.remove(); return; }
     const paths = [...markers.keys()];
-    const nameCounts = new Map();
+    const nameCounts = new Map<string, number>();
     for (const path of paths) nameCounts.set(noteName(path), (nameCounts.get(noteName(path)) || 0) + 1);
-    const highlight = (path) => {
+    const highlight = (path: string | null) => {
       plot.toggleClass('has-legend-highlight', path !== null);
       for (const [filePath, entries] of markers) {
         for (const { button } of entries) button.toggleClass('is-legend-highlighted', filePath === path);
@@ -943,7 +945,7 @@ class InkTraceTimeline {
       });
       this.setSessionColor(item, path);
       item.createSpan({ cls: 'inktrace-gantt-legend-swatch', attr: { 'aria-hidden': 'true' } });
-      item.createSpan({ cls: 'inktrace-gantt-legend-name', text: nameCounts.get(name) > 1 ? path.replace(/\.md$/i, '') : name });
+      item.createSpan({ cls: 'inktrace-gantt-legend-name', text: (nameCounts.get(name) ?? 0) > 1 ? path.replace(/\.md$/i, '') : name });
       item.addEventListener('mouseenter', () => highlight(path));
       item.addEventListener('mouseleave', () => highlight(null));
       item.addEventListener('focus', () => highlight(path));
@@ -953,7 +955,7 @@ class InkTraceTimeline {
     legend.createDiv({ cls: 'inktrace-gantt-legend-hint', text: '淡色 无快照 · 鲜色 有快照' });
   }
 
-  renderChronology(container, sessions, revision) {
+  renderChronology(container: HTMLElement, sessions: WritingSession[], revision: number) {
     const timeline = container.createDiv({ cls: 'inktrace-chronology' });
     const summary = timeline.createDiv({ cls: 'inktrace-detail-summary' });
     const totals = [
@@ -971,13 +973,14 @@ class InkTraceTimeline {
     heading.createEl('h3', { text: '全部写作区段' });
     heading.createSpan({ text: '北京时间 · 最新在上' });
     const maximum = sessions.reduce((max, session) => Math.max(max, session.activeSeconds), 0);
-    const markers = new Map();
-    const groups = new Map();
+    const markers: SnapshotMarkers = new Map();
+    const groups = new Map<string, WritingSession[]>();
     const ordered = [...sessions].sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
     for (const session of ordered) {
       const day = formatDateTime(session.start).slice(0, 10);
-      if (!groups.has(day)) groups.set(day, []);
-      groups.get(day).push(session);
+      const daySessions = groups.get(day) ?? [];
+      daySessions.push(session);
+      groups.set(day, daySessions);
     }
     if (!groups.size) timeline.createDiv({ cls: 'inktrace-live-empty', text: '这篇笔记暂无写作区段。' });
     for (const [day, daySessions] of groups) {
@@ -1014,15 +1017,16 @@ class InkTraceTimeline {
         duration.toggleClass('is-instant', instant);
         setIcon(button.createSpan({ cls: 'inktrace-duration-history', attr: { 'aria-hidden': 'true' } }), 'history');
         button.addEventListener('click', () => this.plugin.openSnapshot(session));
-        if (!markers.has(session.filePath)) markers.set(session.filePath, []);
-        markers.get(session.filePath).push({ session, button });
+        const noteMarkers = markers.get(session.filePath) ?? [];
+        noteMarkers.push({ session, button });
+        markers.set(session.filePath, noteMarkers);
       }
     }
     if (groups.size) timeline.createDiv({ cls: 'inktrace-detail-caption', text: '时长条以本篇最长区段为基准，颜色随时长加深。灰色历史图标表示暂无快照。' });
     void this.updateSnapshotMarkers(markers, revision);
   }
 
-  async updateSnapshotMarkers(markers, revision) {
+  async updateSnapshotMarkers(markers: SnapshotMarkers, revision: number) {
     for (const [path, entries] of markers) {
       if (this.revision !== revision || !this.plugin.timelineViews.has(this)) return;
       const snapshots = await this.plugin.getSnapshotTimes(path);
@@ -1035,13 +1039,13 @@ class InkTraceTimeline {
     }
   }
 
-  addStat(parent, label, value) {
+  addStat(parent: HTMLElement, label: string, value: string) {
     const card = parent.createDiv({ cls: 'inktrace-stat-card' });
     card.createDiv({ cls: 'inktrace-stat-label', text: label });
     card.createDiv({ cls: 'inktrace-stat-value', text: value });
   }
 
-  renderLivePanel(container) {
+  renderLivePanel(container: HTMLElement) {
     if (!this.plugin.settings.showIdleProgress || !this.plugin.openSessions.size) return;
     const panel = container.createDiv({ cls: 'inktrace-live-panel' });
     panel.createDiv({ cls: 'inktrace-section-title', text: '当前写作区段' });
@@ -1049,7 +1053,7 @@ class InkTraceTimeline {
     for (const session of this.plugin.openSessions.values()) {
       const fileRow = panel.createDiv({ cls: 'inktrace-live-row' });
       const title = fileRow.createDiv({ cls: 'inktrace-live-title' });
-      title.createSpan({ text: session.filePath.split('/').pop().replace(/\.md$/i, '') });
+      title.createSpan({ text: noteName(session.filePath) });
       const state = title.createSpan({ cls: 'inktrace-live-state' });
       const track = fileRow.createDiv({ cls: 'inktrace-progress-track' });
       const fill = track.createDiv({ cls: 'inktrace-progress-fill' });
@@ -1071,7 +1075,7 @@ class InkTraceTimeline {
     }
   }
 
-  renderPendingNotes(container) {
+  renderPendingNotes(container: HTMLElement) {
     const pending = this.plugin.getPendingNotes();
     if (!pending.length) return;
     const section = container.createDiv({ cls: 'inktrace-pending-panel' });
@@ -1109,7 +1113,9 @@ class InkTraceTimeline {
 }
 
 class InkTraceSettingTab extends PluginSettingTab {
-  constructor(app, plugin) {
+  declare plugin: InkTracePlugin;
+
+  constructor(app: App, plugin: InkTracePlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
@@ -1137,7 +1143,7 @@ class InkTraceSettingTab extends PluginSettingTab {
     this.renderPropertySettings(properties.createDiv({ cls: 'inktrace-property-settings inktrace-settings-card' }));
   }
 
-  renderTrackingSettings(containerEl) {
+  renderTrackingSettings(containerEl: HTMLElement) {
     new Setting(containerEl)
       .setName('启用写作追踪')
       .setDesc('监听 Markdown 笔记的实际编辑事件。')
@@ -1171,7 +1177,7 @@ class InkTraceSettingTab extends PluginSettingTab {
       });
   }
 
-  renderDisplaySettings(containerEl) {
+  renderDisplaySettings(containerEl: HTMLElement) {
     new Setting(containerEl)
       .setName('显示空闲暂停进度')
       .setDesc('在 InkTrace 时间线顶部显示当前写作区段距离自动暂停的剩余时间。')
@@ -1233,7 +1239,7 @@ class InkTraceSettingTab extends PluginSettingTab {
         }));
   }
 
-  renderExclusionSettings(containerEl) {
+  renderExclusionSettings(containerEl: HTMLElement) {
     containerEl.createDiv({
       cls: 'setting-item-description',
       text: '排除的笔记会跳过属性初始化（包括批量初始化）、自动属性写回和写作追踪，并从待完成列表和写作时间线中隐藏。已有写作记录会保留。'
@@ -1247,7 +1253,7 @@ class InkTraceSettingTab extends PluginSettingTab {
     for (const [key, name, description] of [
       ['includeExcludedInVaultSummary', '仓库概况统计排除路径', '开启后，排除的笔记也参与使用天数、笔记数量和标签数量统计。'],
       ['includeExcludedInHeatmap', '热力图统计排除路径', '开启后，勾选显示的排除笔记按文件系统的创建和修改时间计入热力图。关闭后隐藏所有排除路径。']
-    ]) {
+    ] as const) {
       new Setting(card).setName(name).setDesc(description)
         .addToggle((toggle) => toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
           this.plugin.settings[key] = value;
@@ -1258,15 +1264,15 @@ class InkTraceSettingTab extends PluginSettingTab {
     }
   }
 
-  renderExclusionSetting(container, key, name, description, getItems, heatmapKey) {
+  renderExclusionSetting(container: HTMLElement, key: 'excludedFiles' | 'excludedFolders', name: string, description: string, getItems: () => TAbstractFile[], heatmapKey: 'heatmapExcludedFiles' | 'heatmapExcludedFolders') {
     const settings = this.plugin.settings;
     const card = container.createDiv({ cls: 'inktrace-exclusion-card' });
     const setting = new Setting(card).setName(name).setDesc(description);
     const rows = card.createDiv({ cls: 'inktrace-exclusion-rows', attr: { role: 'group', 'aria-label': name } });
     const details = card.createEl('details', { cls: 'inktrace-exclusion-details' });
     details.createEl('summary', { text: `批量编辑${name}` });
-    let input;
-    let chooseButton;
+    let input: TextAreaComponent;
+    let chooseButton: HTMLButtonElement;
     const renderRows = () => {
       rows.empty();
       const hidden = new Map(excludedPathList(settings[heatmapKey]).map((path) => [normalizeExcludedPath(path), path]));
@@ -1300,7 +1306,7 @@ class InkTraceSettingTab extends PluginSettingTab {
         });
       }
     };
-    const save = async (value) => {
+    const save = async (value: string) => {
       settings[key] = value;
       this.plugin.applyExclusions();
       renderRows();
@@ -1328,7 +1334,7 @@ class InkTraceSettingTab extends PluginSettingTab {
     renderRows();
   }
 
-  renderPropertySettings(section) {
+  renderPropertySettings(section: HTMLElement) {
     section.empty();
     const settings = this.plugin.settings;
     new Setting(section)
@@ -1390,7 +1396,7 @@ class InkTraceSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           }));
       }
-      const move = async (direction) => {
+      const move = async (direction: -1 | 1) => {
         const next = [...order];
         [next[index], next[index + direction]] = [next[index + direction], next[index]];
         settings.propertyOrder = next;
@@ -1423,9 +1429,37 @@ class InkTraceSettingTab extends PluginSettingTab {
   }
 }
 
-module.exports = class InkTracePlugin extends Plugin {
+export default class InkTracePlugin extends Plugin {
+  declare settings: InkTraceSettings;
+  declare data: { version: number; sessions: WritingSession[] };
+  declare openSessions: Map<string, WritingSession>;
+  declare timers: Map<string, number>;
+  declare timelineViews: Set<InkTraceTimeline>;
+  declare snapshotTimes: Map<string, { expires: number; result: Promise<SnapshotTime[] | null> }>;
+  declare suppressedPaths: Set<string>;
+  declare lastBodyByPath: Map<string, string>;
+  declare noteDates: WeakMap<TFile, NoteDates & { signature: string }>;
+  declare excludedHeatmapDates: WeakMap<TFile, NoteDates>;
+  declare summaryFileTags: WeakMap<TFile, string>;
+  declare heatmapMetadataActivity: HeatmapActivity | null;
+  declare completedBeforeCache: WeakSet<TFile>;
+  declare lastCompletionState: WeakMap<TFile, boolean>;
+  declare completionWrites: WeakSet<TFile>;
+  declare saveTimer: number | null;
+  declare viewRefreshTimer: number | null;
+  declare frontmatterWriteQueue: Promise<unknown>;
+  declare bulkInitialization: Promise<BulkInitializationReport> | null;
+  declare unloading?: boolean;
+  declare statusItem?: HTMLElement;
+  declare statusIcon?: HTMLSpanElement;
+  declare statusProgress?: HTMLSpanElement;
+  declare statusProgressFill?: HTMLSpanElement;
+  declare statusText?: HTMLSpanElement;
+  declare snapshotModal?: InkTraceSnapshotModal | null;
+  declare timelineModal?: InkTraceModal | null;
+
   async onload() {
-    const stored = await this.loadData() || {};
+    const stored: StoredData = await this.loadData() || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
     if (!Object.hasOwn(TIMELINE_THEMES, this.settings.timelineTheme)) this.settings.timelineTheme = DEFAULT_SETTINGS.timelineTheme;
     if (stored.settings?.excludedFiles === undefined) {
@@ -1523,7 +1557,7 @@ module.exports = class InkTracePlugin extends Plugin {
         if (previousBody !== undefined && previousBody === body) return;
       }
       if (!this.settings.trackingEnabled || this.isExcluded(file.path) || this.suppressedPaths.has(file.path)) return;
-      this.recordEdit(file, editor);
+      this.recordEdit(file);
     }));
 
     this.registerEvent(this.app.workspace.on('layout-change', () => this.refreshViews()));
@@ -1579,11 +1613,13 @@ module.exports = class InkTracePlugin extends Plugin {
       if (previous?.created === current.created && previous?.modified === current.modified) return;
       this.refreshHeatmap();
     }));
-    for (const event of ['create', 'delete']) this.registerEvent(this.app.vault.on(event, (file) => {
+    const onVaultCollectionChange = (file: TAbstractFile) => {
       if (!isMarkdownFile(file) && !(file instanceof TFolder)) return;
       if (this.includesInHeatmap(file.path)) this.heatmapMetadataActivity = null;
       this.refreshOverviewViews();
-    }));
+    };
+    this.registerEvent(this.app.vault.on('create', onVaultCollectionChange));
+    this.registerEvent(this.app.vault.on('delete', onVaultCollectionChange));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
       for (const session of this.data.sessions) {
         if (session.filePath === oldPath) session.filePath = file.path;
@@ -1657,22 +1693,22 @@ module.exports = class InkTracePlugin extends Plugin {
     }
   }
 
-  isTrackedPropertySet(properties) {
+  isTrackedPropertySet(properties: Frontmatter) {
     return ['writing time', 'writing sessions', 'writing status', 'date completed'].some((name) => hasProperty(properties, name));
   }
 
-  needsDateNormalization(properties, previousFormat) {
+  needsDateNormalization(properties: Frontmatter, previousFormat?: string) {
     return DATE_PROPERTIES.some((name) => hasProperty(properties, name)
       && normalizePropertyDate(properties[name], this.settings, previousFormat) !== properties[name]);
   }
 
-  normalizeDates(properties, previousFormat) {
+  normalizeDates(properties: Frontmatter, previousFormat?: string) {
     for (const name of DATE_PROPERTIES) {
       if (hasProperty(properties, name)) properties[name] = normalizePropertyDate(properties[name], this.settings, previousFormat);
     }
   }
 
-  async normalizeNoteDates(file, previousFormat) {
+  async normalizeNoteDates(file: TFile, previousFormat?: string) {
     const path = file.path;
     if (this.isExcluded(path)) return;
     this.suppressedPaths.add(path);
@@ -1683,7 +1719,7 @@ module.exports = class InkTracePlugin extends Plugin {
     }
   }
 
-  async applyDateFormat(format, locale) {
+  async applyDateFormat(format: string, locale: string) {
     const operation = this.frontmatterWriteQueue.then(async () => {
       const previousFormat = this.settings.dateFormat;
       this.settings.previousDateFormats = [...new Set([previousFormat, ...this.settings.previousDateFormats])];
@@ -1707,13 +1743,13 @@ module.exports = class InkTracePlugin extends Plugin {
     await operation;
   }
 
-  queuePropertyWrite(file, options = {}) {
+  queuePropertyWrite(file: TFile, options: PropertyWriteOptions = {}) {
     const operation = this.frontmatterWriteQueue.then(() => this.updateNoteProperties(file, options));
     this.frontmatterWriteQueue = operation.catch((error) => console.error('InkTrace frontmatter update failed', error));
     return operation;
   }
 
-  async initializeNoteProperties(file, notify = true) {
+  async initializeNoteProperties(file: TFile, notify = true) {
     if (this.isExcluded(file.path)) {
       if (notify) new Notice(`已跳过排除的笔记：${file.basename}`);
       return;
@@ -1722,7 +1758,7 @@ module.exports = class InkTracePlugin extends Plugin {
       const moved = await this.queuePropertyWrite(file, { moveTags: notify && this.settings.moveInlineTags });
       if (notify) new Notice(`已初始化属性：${file.basename}${moved ? `，迁移 ${moved} 个正文标签` : ''}`);
     } catch (error) {
-      if (notify) new Notice(`属性初始化失败：${file.basename}。${error.message || error}`);
+      if (notify) new Notice(`属性初始化失败：${file.basename}。${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -1732,7 +1768,7 @@ module.exports = class InkTracePlugin extends Plugin {
       return this.bulkInitialization;
     }
     const files = this.app.vault.getMarkdownFiles();
-    const report = { initialized: 0, skipped: 0, movedTags: 0, failed: [], remaining: 0 };
+    const report: BulkInitializationReport = { initialized: 0, skipped: 0, movedTags: 0, failed: [], remaining: 0 };
     const progress = new Notice(`正在初始化笔记 0/${files.length}`, 0);
     const operation = (async () => {
       for (const [index, file] of files.entries()) {
@@ -1748,7 +1784,7 @@ module.exports = class InkTracePlugin extends Plugin {
             report.initialized++;
           } catch (error) {
             if (this.isExcluded(file.path)) report.skipped++;
-            else report.failed.push({ path: file.path, error: String(error.message || error) });
+            else report.failed.push({ path: file.path, error: error instanceof Error ? error.message : String(error) });
           }
         }
         progress.setMessage(`正在初始化笔记 ${index + 1}/${files.length} · 已跳过 ${report.skipped} 篇`);
@@ -1768,15 +1804,16 @@ module.exports = class InkTracePlugin extends Plugin {
     }
   }
 
-  async updateNoteProperties(file, { updateSummary = false, markComplete = false, moveTags = false } = {}) {
+  async updateNoteProperties(file: TFile, { updateSummary = false, markComplete = false, moveTags = false }: PropertyWriteOptions = {}) {
     const path = file.path;
     if (this.isExcluded(path)) throw new Error('此笔记已被排除。');
     const stat = await this.app.vault.adapter.stat(path);
     if (!stat || stat.type !== 'file') throw new Error('无法读取文件的创建与修改时间。');
     const sessions = this.data.sessions.filter((session) => session.filePath === path);
-    const last = sessions.reduce((latest, session) => !latest || Date.parse(session.lastActivityAt) > Date.parse(latest.lastActivityAt) ? session : latest, null);
+    const last = sessions.reduce<WritingSession | null>((latest, session) =>
+      !latest || Date.parse(session.lastActivityAt) > Date.parse(latest.lastActivityAt) ? session : latest, null);
     const totalSeconds = sessions.reduce((total, session) => total + session.activeSeconds, 0);
-    const defaults = {
+    const defaults: Frontmatter = {
       'date created': formatPropertyDate(stat.ctime, this.settings),
       'date modified': formatPropertyDate(stat.mtime, this.settings),
       'date completed': null,
@@ -1784,7 +1821,7 @@ module.exports = class InkTracePlugin extends Plugin {
       'writing sessions': sessions.length,
       'writing status': null
     };
-    const update = (properties) => {
+    const update = (properties: Frontmatter) => {
       if (this.isExcluded(file.path)) throw new Error('此笔记已被排除。');
       migratePropertyNames(properties);
       this.normalizeDates(properties);
@@ -1806,7 +1843,7 @@ module.exports = class InkTracePlugin extends Plugin {
         properties['date completed'] = formatPropertyDate(new Date(), this.settings);
       }
       const keys = [...new Set([...this.getPropertyOrder(), ...Object.keys(properties)])];
-      const ordered = keys.filter((name) => hasProperty(properties, name)).map((name) => [name, properties[name]]);
+      const ordered = keys.filter((name) => hasProperty(properties, name)).map((name) => [name, properties[name]] as const);
       for (const name of Object.keys(properties)) delete properties[name];
       for (const [name, value] of ordered) Object.defineProperty(properties, name, { value, enumerable: true, writable: true, configurable: true });
     };
@@ -1820,8 +1857,8 @@ module.exports = class InkTracePlugin extends Plugin {
     }
   }
 
-  async getCurrentTagMetadata(file, source) {
-    const cache = this.app.metadataCache;
+  async getCurrentTagMetadata(file: TFile, source: string) {
+    const cache = this.app.metadataCache as InternalMetadataCache;
     const bytes = new TextEncoder().encode(source);
     const parsed = await cache.computeMetadataAsync?.(bytes.buffer);
     if (parsed) return parsed;
@@ -1833,9 +1870,9 @@ module.exports = class InkTracePlugin extends Plugin {
     throw new Error('无法确认当前正文的标签位置，请保存笔记后重试。');
   }
 
-  async moveInlineTagsToProperties(file, updateProperties) {
+  async moveInlineTagsToProperties(file: TFile, updateProperties: (properties: Frontmatter) => void) {
     const views = this.app.workspace.getLeavesOfType('markdown').map((leaf) => leaf.view)
-      .filter((view) => view instanceof MarkdownView && view.file === file && view.editor);
+      .filter((view): view is MarkdownView => view instanceof MarkdownView && view.file === file && Boolean(view.editor));
     for (const view of views) await view.save?.();
     const source = await this.app.vault.read(file);
     const metadata = await this.getCurrentTagMetadata(file, source);
@@ -1845,18 +1882,19 @@ module.exports = class InkTracePlugin extends Plugin {
       return 0;
     }
     const frontmatterEnd = metadata.frontmatterPosition?.end.offset || 0;
-    let properties = {};
+    let properties: Frontmatter = {};
     if (frontmatterEnd) {
       const header = source.slice(0, frontmatterEnd).match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*$/m);
       if (!header) throw new Error('无法确认 YAML 边界，已保留正文标签。');
       properties = parseYaml(header[1]) ?? {};
       if (typeof properties !== 'object' || Array.isArray(properties)) throw new Error('笔记 YAML 不是属性映射。');
     }
-    let existing = properties.tags;
-    if (existing == null) existing = [];
-    else if (typeof existing === 'string') existing = existing.split(/[,\s]+/).filter(Boolean);
-    else if (!Array.isArray(existing)) throw new Error('现有 tags 属性无法安全合并。');
-    const combined = [...existing];
+    const existing = properties.tags;
+    let combined: unknown[];
+    if (existing == null) combined = [];
+    else if (typeof existing === 'string') combined = existing.split(/[,\s]+/).filter(Boolean);
+    else if (Array.isArray(existing)) combined = [...existing];
+    else throw new Error('现有 tags 属性无法安全合并。');
     const seen = new Set(combined.map((tag) => String(tag).replace(/^#/, '').toLowerCase()));
     let body = source.slice(frontmatterEnd);
     for (const tag of [...tags].sort((a, b) => b.position.start.offset - a.position.start.offset)) {
@@ -1905,7 +1943,7 @@ module.exports = class InkTracePlugin extends Plugin {
       return;
     }
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_INKTRACE);
-    let leaf = leaves.find((entry) => entry.getRoot() !== this.app.workspace.rootSplit);
+    let leaf: WorkspaceLeaf | null | undefined = leaves.find((entry) => entry.getRoot() !== this.app.workspace.rootSplit);
     if (!leaf) {
       leaf = this.app.workspace.getRightLeaf(false);
       if (!leaf) return;
@@ -1914,12 +1952,12 @@ module.exports = class InkTracePlugin extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
 
-  async openTimelineTab(source) {
+  async openTimelineTab(source: InkTraceTimeline) {
     const workspace = this.app.workspace;
     const leaf = workspace.getLeaf('tab');
     await leaf.setViewState({ type: VIEW_TYPE_INKTRACE, active: true });
     await workspace.revealLeaf(leaf);
-    if (this.timelineModal?.timeline === source) this.timelineModal.close();
+    if (this.timelineModal?.timeline === source) this.timelineModal?.close();
   }
 
   getActiveMarkdownFile() {
@@ -1927,17 +1965,18 @@ module.exports = class InkTracePlugin extends Plugin {
     return view?.file || null;
   }
 
-  getRemainingTime(session) {
+  getRemainingTime(session: WritingSession) {
     const timeout = this.settings.idleTimeoutMinutes * 60000;
     return Math.min(timeout, Math.max(0, Date.parse(session.lastActivityAt) + timeout - Date.now()));
   }
 
   getFileRecovery() {
-    const core = this.app.internalPlugins?.getPluginById?.('file-recovery');
+    const app = this.app as App & { internalPlugins?: InternalPluginRegistry };
+    const core = app.internalPlugins?.getPluginById?.('file-recovery');
     return core?.enabled ? core.instance : null;
   }
 
-  async readSnapshots(path) {
+  async readSnapshots(path: string) {
     const recovery = this.getFileRecovery();
     if (!recovery?.db) throw new Error('File Recovery is unavailable');
     // Obsidian's internal IndexedDB schema, verified on desktop 1.15.1.
@@ -1946,7 +1985,7 @@ module.exports = class InkTracePlugin extends Plugin {
     return rows.filter((row) => Number.isFinite(row.ts) && typeof row.data === 'string');
   }
 
-  getSnapshotTimes(path) {
+  getSnapshotTimes(path: string) {
     if (!this.getFileRecovery()?.db) return Promise.resolve(null);
     const now = Date.now();
     const cached = this.snapshotTimes.get(path);
@@ -1958,7 +1997,7 @@ module.exports = class InkTracePlugin extends Plugin {
     return result;
   }
 
-  matchSnapshots(session, snapshots) {
+  matchSnapshots<T extends SnapshotTime>(session: WritingSession, snapshots: T[]) {
     const start = Date.parse(session.start);
     const lastEdit = Date.parse(session.lastActivityAt || session.start);
     const interval = Number(this.getFileRecovery()?.options?.intervalMinutes);
@@ -1971,31 +2010,33 @@ module.exports = class InkTracePlugin extends Plugin {
     return snapshots.filter(({ ts }) => ts >= start && ts <= end).sort((a, b) => b.ts - a.ts);
   }
 
-  openSnapshot(session, showNote) {
+  openSnapshot(session: WritingSession, showNote?: () => void) {
     this.snapshotModal?.close();
     this.snapshotModal = new InkTraceSnapshotModal(this, session, showNote);
     this.snapshotModal.open();
   }
 
   updateStatusCountdown() {
-    if (!this.statusItem) return;
+    const { statusItem, statusProgress, statusIcon, statusProgressFill, statusText } = this;
+    if (!statusItem || !statusProgress || !statusIcon || !statusProgressFill || !statusText) return;
     const file = this.app.workspace.getActiveFile();
-    this.statusItem.hidden = !this.settings.showStatusCountdown || !this.settings.trackingEnabled
-      || !isMarkdownFile(file) || this.isExcluded(file.path);
-    if (this.statusItem.hidden) return;
+    const visible = this.settings.showStatusCountdown && this.settings.trackingEnabled &&
+      isMarkdownFile(file) && !this.isExcluded(file.path);
+    statusItem.hidden = !visible;
+    if (!visible) return;
     const session = this.openSessions.get(file.path);
     const remaining = session ? this.getRemainingTime(session) : 0;
-    this.statusItem.toggleClass('is-writing', remaining > 0);
+    statusItem.toggleClass('is-writing', remaining > 0);
     const progress = this.settings.statusCountdownStyle === 'progress';
-    this.statusProgress.hidden = !progress;
-    this.statusIcon.hidden = progress;
+    statusProgress.hidden = !progress;
+    statusIcon.hidden = progress;
     const remainingPercent = 100 * remaining / (this.settings.idleTimeoutMinutes * 60000);
-    this.statusProgressFill.style.width = `${remainingPercent}%`;
-    this.statusProgress.setAttribute('aria-valuenow', String(Math.round(remainingPercent)));
-    this.statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
+    statusProgressFill.style.width = `${remainingPercent}%`;
+    statusProgress.setAttribute('aria-valuenow', String(Math.round(remainingPercent)));
+    statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
     const description = remaining > 0 ? `写作 · ${formatCountdown(remaining)} 后暂停` : '写作已暂停';
-    this.statusText.textContent = progress ? formatCountdown(remaining) : description;
-    this.statusItem.title = `${file.basename} · ${description}`;
+    statusText.textContent = progress ? formatCountdown(remaining) : description;
+    statusItem.title = `${file.basename} · ${description}`;
   }
 
   updateCountdowns() {
@@ -2003,7 +2044,7 @@ module.exports = class InkTracePlugin extends Plugin {
     for (const view of this.timelineViews) view.updateCountdowns();
   }
 
-  isExcluded(path) {
+  isExcluded(path: string) {
     const normalized = normalizeExcludedPath(path);
     const files = excludedPathList(this.settings.excludedFiles).map(normalizeExcludedPath);
     const folders = excludedPathList(this.settings.excludedFolders).map(normalizeExcludedPath).filter(Boolean);
@@ -2018,7 +2059,7 @@ module.exports = class InkTracePlugin extends Plugin {
     this.refreshViews();
   }
 
-  recordEdit(file, editor) {
+  recordEdit(file: TFile) {
     const now = new Date();
     const filePath = file.path;
     const timeoutMs = this.settings.idleTimeoutMinutes * 60000;
@@ -2044,8 +2085,8 @@ module.exports = class InkTracePlugin extends Plugin {
     this.scheduleViewRefresh();
   }
 
-  startSession(filePath, start) {
-    const session = {
+  startSession(filePath: string, start: Date) {
+    const session: WritingSession = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       filePath,
       start: start.toISOString(),
@@ -2058,7 +2099,7 @@ module.exports = class InkTracePlugin extends Plugin {
     this.openSessions.set(filePath, session);
   }
 
-  scheduleFinalize(filePath) {
+  scheduleFinalize(filePath: string) {
     if (this.timers.has(filePath)) window.clearTimeout(this.timers.get(filePath));
     const session = this.openSessions.get(filePath);
     if (!session) return;
@@ -2073,7 +2114,7 @@ module.exports = class InkTracePlugin extends Plugin {
     }, timeout));
   }
 
-  finalizeSession(filePath, end = new Date(), duringUnload = false) {
+  finalizeSession(filePath: string, end = new Date(), duringUnload = false) {
     const session = this.openSessions.get(filePath);
     if (!session) return;
     session.end = end.toISOString();
@@ -2087,17 +2128,17 @@ module.exports = class InkTracePlugin extends Plugin {
     }
   }
 
-  queueFrontmatterSummary(filePath) {
+  queueFrontmatterSummary(filePath: string) {
     void this.writeFrontmatterSummary(filePath).catch(() => {});
   }
 
-  async writeFrontmatterSummary(filePath) {
+  async writeFrontmatterSummary(filePath: string) {
     const file = this.app.vault.getAbstractFileByPath(filePath);
     if (!isMarkdownFile(file) || this.isExcluded(filePath)) return;
     await this.queuePropertyWrite(file, { updateSummary: true });
   }
 
-  async markComplete(file) {
+  async markComplete(file: TFile) {
     if (this.completionWrites.has(file)) return;
     this.completionWrites.add(file);
     try {
@@ -2120,26 +2161,26 @@ module.exports = class InkTracePlugin extends Plugin {
     }, 1000);
   }
 
-  getVisibleSessions(days) {
+  getVisibleSessions(days: number) {
     const threshold = Date.now() - days * 86400000;
     return this.data.sessions.filter((session) => !this.isExcluded(session.filePath) && new Date(session.end || session.lastActivityAt).getTime() >= threshold);
   }
 
-  getFileSystemDates(file) {
+  getFileSystemDates(file: TFile): NoteDates {
     return {
       created: parseStoredDate(file.stat.ctime, this.settings)?.format('YYYY-MM-DD') ?? null,
       modified: parseStoredDate(file.stat.mtime, this.settings)?.format('YYYY-MM-DD') ?? null
     };
   }
 
-  getNoteDates(file, frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter) {
+  getNoteDates(file: TFile, frontmatter: Frontmatter | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter) {
     const properties = frontmatter || {};
     const createdValues = [properties['date created'], properties.writing_started_at, properties.date_created, file.stat.ctime];
     const modifiedValues = [properties['date modified'], properties.writing_last_active_at, properties.date_modified, file.stat.mtime];
     const signature = JSON.stringify([createdValues, modifiedValues, this.settings.dateFormat, this.settings.dateWeekdayLanguage, this.settings.previousDateFormats]);
     const cached = this.noteDates.get(file);
     if (cached?.signature === signature) return cached;
-    const firstValidDate = (values) => {
+    const firstValidDate = (values: unknown[]) => {
       for (const value of values) {
         const date = parseStoredDate(value, this.settings);
         if (date) return date.format('YYYY-MM-DD');
@@ -2151,19 +2192,19 @@ module.exports = class InkTracePlugin extends Plugin {
     return result;
   }
 
-  getSummaryTags(cache) {
+  getSummaryTags(cache?: CachedMetadata | null) {
     return [...new Set((cache ? getAllTags(cache) || [] : []).map((tag) => tag.toLowerCase()))].sort();
   }
 
-  includesInVaultSummary(path) {
+  includesInVaultSummary(path: string) {
     return this.settings.includeExcludedInVaultSummary || !this.isExcluded(path);
   }
 
-  includesInHeatmap(path) {
+  includesInHeatmap(path: string) {
     return !this.isHeatmapPathExcluded(path) && (this.settings.includeExcludedInHeatmap || !this.isExcluded(path));
   }
 
-  isHeatmapPathExcluded(path) {
+  isHeatmapPathExcluded(path: string) {
     const normalized = normalizeExcludedPath(path);
     if (excludedPathList(this.settings.heatmapExcludedFiles).some((value) => normalizeExcludedPath(value) === normalized)) return true;
     const hiddenFolders = excludedPathList(this.settings.heatmapExcludedFolders).map(normalizeExcludedPath).filter(Boolean);
@@ -2188,7 +2229,7 @@ module.exports = class InkTracePlugin extends Plugin {
   }
 
   getHeatmapActivity() {
-    const createDay = () => ({ created: new Set(), edited: new Set(), seconds: 0, sessions: 0 });
+    const createDay = (): HeatmapDay => ({ created: new Set(), edited: new Set(), seconds: 0, sessions: 0 });
     if (!this.heatmapMetadataActivity) {
       this.heatmapMetadataActivity = new Map();
       for (const file of this.app.vault.getMarkdownFiles()) {
@@ -2197,23 +2238,23 @@ module.exports = class InkTracePlugin extends Plugin {
         const dates = excluded ? this.getFileSystemDates(file) : this.getNoteDates(file);
         if (excluded) this.excludedHeatmapDates.set(file, dates);
         const { created, modified } = dates;
-        for (const [date, type] of [[created, 'created'], [modified, 'edited']]) {
+        for (const [date, type] of [[created, 'created'], [modified, 'edited']] as const) {
           if (!date) continue;
-          if (!this.heatmapMetadataActivity.has(date)) this.heatmapMetadataActivity.set(date, createDay());
-          this.heatmapMetadataActivity.get(date)[type].add(file.path);
+          const day = this.heatmapMetadataActivity.get(date) ?? createDay();
+          day[type].add(file.path);
+          this.heatmapMetadataActivity.set(date, day);
         }
       }
     }
     const activity = new Map(this.heatmapMetadataActivity);
-    const sessionDays = new Set();
-    const getSessionDay = (date) => {
-      if (!sessionDays.has(date)) {
-        const existing = activity.get(date);
-        const day = existing ? { created: new Set(existing.created), edited: new Set(existing.edited), seconds: 0, sessions: 0 } : createDay();
-        activity.set(date, day);
-        sessionDays.add(date);
-      }
-      return activity.get(date);
+    const sessionDays = new Set<string>();
+    const getSessionDay = (date: string) => {
+      const existing = activity.get(date);
+      if (existing && sessionDays.has(date)) return existing;
+      const day = existing ? { created: new Set(existing.created), edited: new Set(existing.edited), seconds: 0, sessions: 0 } : createDay();
+      activity.set(date, day);
+      sessionDays.add(date);
+      return day;
     };
     for (const session of this.data.sessions) {
       if (this.isExcluded(session.filePath) || this.isHeatmapPathExcluded(session.filePath)) continue;
@@ -2235,7 +2276,7 @@ module.exports = class InkTracePlugin extends Plugin {
     return activity;
   }
 
-  getStats(days) {
+  getStats(days: number) {
     const sessions = this.getVisibleSessions(days);
     const notes = new Set(sessions.map((session) => session.filePath));
     const activeDays = new Set(sessions.map((session) => beijingDateTime(session.start).slice(0, 10)));
@@ -2266,7 +2307,7 @@ module.exports = class InkTracePlugin extends Plugin {
         totalSeconds: sessions.reduce((total, session) => total + session.activeSeconds, 0)
       });
     }
-    return pending.sort((a, b) => new Date(b.lastActivityAt) - new Date(a.lastActivityAt));
+    return pending.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
   }
 
   refreshViews() {
@@ -2295,7 +2336,7 @@ module.exports = class InkTracePlugin extends Plugin {
     this.refreshOverviewViews();
   }
 
-  async openFile(path, newTab = false) {
+  async openFile(path: string, newTab = false) {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (isMarkdownFile(file)) {
       const workspace = this.app.workspace;
@@ -2315,4 +2356,4 @@ module.exports = class InkTracePlugin extends Plugin {
     URL.revokeObjectURL(url);
     new Notice('InkTrace 数据已导出');
   }
-};
+}

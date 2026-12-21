@@ -1,0 +1,16 @@
+{
+  "name": "inktrace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Obsidian 写作活动追踪插件",
+  "scripts": {
+    "dev": "node esbuild.config.mjs --watch",
+    "check": "tsc --noEmit",
+    "build": "npm run check && node esbuild.config.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "obsidian": "1.5.7",
+    "typescript": "5.9.3"
+  }
+}

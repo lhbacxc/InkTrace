@@ -45,7 +45,7 @@ InkTrace 是一个本地优先的 Obsidian 写作活动追踪插件。它监听 
 
 ## 安装
 
-将本目录复制到 vault 的 `.obsidian/plugins/inktrace/`，确保目录内有以下文件。
+将以下三个安装文件复制到 vault 的 `.obsidian/plugins/inktrace/`。从源码安装时，先按下方步骤构建，再从 `dist/` 复制。
 
 ```text
 manifest.json
@@ -54,6 +54,17 @@ styles.css
 ```
 
 在 Obsidian 的第三方插件设置中启用 InkTrace，然后通过命令面板执行“打开 InkTrace 时间线”。
+
+## 从源码构建
+
+开发环境使用 Node.js 和 npm。TypeScript 源码位于 `src/`，esbuild 将插件打包成 `dist/main.js`，并复制 `manifest.json` 与 `styles.css`。
+
+```sh
+npm ci
+npm run build
+```
+
+单独执行 `npm run check` 可进行严格类型检查。`npm run dev` 监听源码和安装文件的改动并重新构建。安装构建产物后，可在启用 CLI 的 Obsidian 桌面端运行 `obsidian plugin:reload id=inktrace`，再运行 `obsidian command id=inktrace:open-timeline` 验证。
 
 ## 数据位置
 

@@ -2,19 +2,22 @@
 
 ## 项目定位
 
-InkTrace 是一个无构建依赖的 Obsidian JavaScript 插件，记录 Markdown 笔记的实际编辑区段，并提供写作活动时间线。
+InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Markdown 笔记的实际编辑区段，并提供写作活动时间线。
 
 ## 文件职责
 
 - `manifest.json` — Obsidian 插件元数据
-- `main.js` — 追踪逻辑、frontmatter 汇总、命令、设置和时间线视图
+- `src/main.ts` — 追踪逻辑、frontmatter 汇总、命令、设置和时间线视图
+- `src/dates.ts` — 北京时间格式化、旧日期解析和日期属性规范化
+- `src/types.ts` — 写作区段、热力图和 Obsidian 内部接口类型
+- `esbuild.config.mjs` — 打包插件并收集安装文件，输出到 `dist/`
 - `styles.css` — 状态栏、中央弹窗及共用的时间线容器样式
 - `README.md` — 安装和功能说明
 
 ## 开发约定
 
 - 文本文件使用 UTF-8
-- 插件运行时依赖 Obsidian 内置 API，不新增 npm 依赖
+- npm 依赖用于开发和构建，`obsidian` 由宿主提供。维护 `src/` 中的源码，构建产物保存在 Git 忽略的 `dist/`
 - 空闲阈值默认 5 分钟
 - 时间线支持 1、7、30、90、365 天范围，实时空闲进度默认开启
 - 总览共用横向时间轴并对重叠区段分轨，顶部热力图按北京时间汇总笔记创建和最近修改日期及写作区段。普通笔记的日期优先读取 YAML，缺失时回退到文件系统时间。排除笔记参与热力图时仅取文件系统的创建和修改时间。单篇详情按日期倒序显示双端时长条，使用单篇最长有效时长计算长度和颜色深度，历史图标独立表示快照状态。操作说明见 `README.md`
@@ -29,6 +32,6 @@ InkTrace 是一个无构建依赖的 Obsidian JavaScript 插件，记录 Markdow
 
 ## 验证
 
-- 使用 `node --check main.js` 检查 JavaScript 语法
-- 将目录复制到 vault 的 `.obsidian/plugins/inktrace/` 后，在 Obsidian 中启用插件进行端到端验证
+- 使用 `npm ci` 安装开发依赖，`npm run check` 执行严格类型检查，`npm run build` 检查并生成安装文件，`npm run dev` 监听源码和安装文件
+- 将 `dist/` 中的三个安装文件复制到 vault 的 `.obsidian/plugins/inktrace/` 后，在 Obsidian 中启用插件进行端到端验证
 - 桌面端开启 CLI 后，可用 `obsidian plugin:reload id=inktrace` 重载，用 `obsidian command id=inktrace:open-timeline` 打开时间线
