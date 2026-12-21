@@ -35,6 +35,8 @@ const DEFAULT_SETTINGS = {
   timelineDays: 90,
   excludedFolders: '',
   excludedFiles: '',
+  heatmapExcludedFiles: '',
+  heatmapExcludedFolders: '',
   includeExcludedInVaultSummary: true,
   includeExcludedInHeatmap: true,
   showIdleProgress: true,
@@ -81,6 +83,7 @@ function parseStoredDate(value, settings, previousFormat) {
   const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) && moment.parseZone(value, moment.ISO_8601, true);
   if (zoned && zoned.isValid()) return zoned.utcOffset(480);
   const formats = [...new Set([previousFormat, settings.dateFormat, DEFAULT_DATE_FORMAT,
+    'YYYY 年 MM 月 DD 日 dddd，HH:mm:ss',
     'YYYY-MM-DD HH:mm:ss', 'YYYY-MM-DD dddd HH:mm', 'YYYY-MM-DD HH:mm', 'YYYY-MM-DD dddd',
     'YYYY-MM-DD', ...settings.previousDateFormats].filter(Boolean))];
   for (const format of formats) {
@@ -338,7 +341,7 @@ class InkTraceView extends ItemView {
   }
 
   async onOpen() {
-    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path) => this.plugin.openFile(path));
+    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path, newTab) => this.plugin.openFile(path, newTab));
     this.timeline.mount();
   }
 
@@ -358,9 +361,9 @@ class InkTraceModal extends Modal {
   }
 
   onOpen() {
-    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path) => {
+    this.timeline = new InkTraceTimeline(this.contentEl, this.plugin, (path, newTab) => {
       this.close();
-      return this.plugin.openFile(path);
+      return this.plugin.openFile(path, newTab);
     }, false);
     this.timeline.mount();
   }
@@ -654,7 +657,21 @@ class InkTraceTimeline {
         item.createSpan({ text: label });
         item.createEl('strong', { text: value });
       }
-      if (notes.length) detail.createDiv({ cls: 'inktrace-heatmap-note-list', text: `笔记 · ${notes.slice(0, 6).map(noteName).join('、')}${notes.length > 6 ? ` 等 ${notes.length} 篇` : ''}`, attr: { title: notes.join('\n') } });
+      if (!notes.length) return;
+      const list = detail.createDiv({ cls: 'inktrace-heatmap-note-list', attr: { role: 'group', 'aria-label': '当天活跃笔记' } });
+      list.createSpan({ text: '笔记' });
+      for (const path of notes) {
+        if (!isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(path))) {
+          list.createSpan({ text: noteName(path), attr: { title: path } });
+          continue;
+        }
+        const button = list.createEl('button', {
+          cls: 'inktrace-heatmap-note',
+          text: noteName(path),
+          attr: { type: 'button', title: path, 'aria-label': `在新标签页打开 ${path}` }
+        });
+        button.addEventListener('click', () => this.openFile(path, true));
+      }
     };
     let displayedActivity = null;
     const updateActivity = (nextActivity) => {
@@ -1100,8 +1117,27 @@ class InkTraceSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
+    containerEl.addClass('inktrace-settings');
     containerEl.createEl('h2', { text: 'InkTrace 设置' });
+    const tracking = containerEl.createEl('section', { cls: 'inktrace-settings-group' });
+    tracking.createEl('h3', { text: '写作追踪' });
+    this.renderTrackingSettings(tracking.createDiv({ cls: 'inktrace-settings-card' }));
+    const display = containerEl.createEl('section', { cls: 'inktrace-settings-group' });
+    display.createEl('h3', { text: '时间线与显示' });
+    this.renderDisplaySettings(display.createDiv({ cls: 'inktrace-settings-card' }));
+    const exclusions = containerEl.createEl('section', { cls: 'inktrace-settings-group' });
+    exclusions.createEl('h3', { text: '排除路径' });
+    this.renderExclusionSettings(exclusions);
 
+    const properties = containerEl.createEl('details', { cls: 'inktrace-settings-group inktrace-property-panel' });
+    const summary = properties.createEl('summary');
+    const summaryCopy = summary.createSpan({ cls: 'inktrace-settings-summary-copy' });
+    summaryCopy.createSpan({ cls: 'inktrace-settings-summary-title', text: '笔记属性' });
+    summaryCopy.createSpan({ cls: 'setting-item-description', text: '日期格式、标签迁移、YAML 属性与排序' });
+    this.renderPropertySettings(properties.createDiv({ cls: 'inktrace-property-settings inktrace-settings-card' }));
+  }
+
+  renderTrackingSettings(containerEl) {
     new Setting(containerEl)
       .setName('启用写作追踪')
       .setDesc('监听 Markdown 笔记的实际编辑事件。')
@@ -1119,31 +1155,23 @@ class InkTraceSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
-      .setName('空闲阈值')
+      .setName('空闲阈值（分钟）')
       .setDesc('连续两次编辑超过这个时间后，上一段写作会结束。')
-      .addText((text) => text
-        .setPlaceholder('5')
-        .setValue(String(this.plugin.settings.idleTimeoutMinutes))
-        .onChange(async (value) => {
-          const minutes = Math.max(1, Math.min(120, Number(value) || 5));
-          this.plugin.settings.idleTimeoutMinutes = minutes;
-          for (const path of this.plugin.openSessions.keys()) this.plugin.scheduleFinalize(path);
-          this.plugin.updateCountdowns();
-          await this.plugin.saveSettings();
-        }));
+      .addText((text) => {
+        text.inputEl.addClass('inktrace-setting-minutes');
+        text.inputEl.inputMode = 'numeric';
+        text.setPlaceholder('5').setValue(String(this.plugin.settings.idleTimeoutMinutes))
+          .onChange(async (value) => {
+            const minutes = Math.max(1, Math.min(120, Number(value) || 5));
+            this.plugin.settings.idleTimeoutMinutes = minutes;
+            for (const path of this.plugin.openSessions.keys()) this.plugin.scheduleFinalize(path);
+            this.plugin.updateCountdowns();
+            await this.plugin.saveSettings();
+          });
+      });
+  }
 
-    new Setting(containerEl)
-      .setName('写入 frontmatter 汇总')
-      .setDesc('写作区段结束时，将累计写作时间和最近写作时间写回当前笔记。')
-      .addToggle((toggle) => toggle
-        .setValue(this.plugin.settings.writeFrontmatter)
-        .onChange(async (value) => {
-          this.plugin.settings.writeFrontmatter = value;
-          await this.plugin.saveSettings();
-        }));
-
-    this.renderPropertySettings(containerEl.createDiv({ cls: 'inktrace-property-settings' }));
-
+  renderDisplaySettings(containerEl) {
     new Setting(containerEl)
       .setName('显示空闲暂停进度')
       .setDesc('在 InkTrace 时间线顶部显示当前写作区段距离自动暂停的剩余时间。')
@@ -1203,59 +1231,113 @@ class InkTraceSettingTab extends PluginSettingTab {
           }
           await this.plugin.saveSettings();
         }));
+  }
 
-    containerEl.createEl('h3', { text: '排除路径' });
+  renderExclusionSettings(containerEl) {
     containerEl.createDiv({
       cls: 'setting-item-description',
       text: '排除的笔记会跳过属性初始化（包括批量初始化）、自动属性写回和写作追踪，并从待完成列表和写作时间线中隐藏。已有写作记录会保留。'
     });
-    this.renderExclusionSetting(containerEl, 'excludedFiles', '排除文件', '每行一个 Markdown 文件的仓库相对路径，例如 日记/示例.md。',
-      () => this.app.vault.getMarkdownFiles());
-    this.renderExclusionSetting(containerEl, 'excludedFolders', '排除文件夹', '每行一个文件夹路径，例如 Templates。包含其所有子文件夹。',
-      () => this.app.vault.getAllLoadedFiles().filter((file) => file instanceof TFolder && file.path && file.path !== '/'));
+    const card = containerEl.createDiv({ cls: 'inktrace-settings-card' });
+    this.renderExclusionSetting(card, 'excludedFiles', '排除文件', '选择文件或批量输入仓库相对路径。',
+      () => this.app.vault.getMarkdownFiles(), 'heatmapExcludedFiles');
+    this.renderExclusionSetting(card, 'excludedFolders', '排除文件夹', '规则适用于文件夹里的笔记和所有子文件夹。',
+      () => this.app.vault.getAllLoadedFiles().filter((file) => file instanceof TFolder && file.path && file.path !== '/'),
+      'heatmapExcludedFolders');
     for (const [key, name, description] of [
       ['includeExcludedInVaultSummary', '仓库概况统计排除路径', '开启后，排除的笔记也参与使用天数、笔记数量和标签数量统计。'],
-      ['includeExcludedInHeatmap', '热力图统计排除路径', '开启后，排除的笔记仅按文件系统的创建和修改时间计入新增和编辑，不计入写作时长和写作区段。']
+      ['includeExcludedInHeatmap', '热力图统计排除路径', '开启后，勾选显示的排除笔记按文件系统的创建和修改时间计入热力图。关闭后隐藏所有排除路径。']
     ]) {
-      new Setting(containerEl).setName(name).setDesc(description)
+      new Setting(card).setName(name).setDesc(description)
         .addToggle((toggle) => toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
           this.plugin.settings[key] = value;
-          if (key === 'includeExcludedInHeatmap') this.plugin.heatmapMetadataActivity = null;
-          this.plugin.refreshOverviewViews();
+          if (key === 'includeExcludedInHeatmap') this.plugin.refreshHeatmap();
+          else this.plugin.refreshOverviewViews();
           await this.plugin.saveSettings();
         }));
     }
   }
 
-  renderExclusionSetting(container, key, name, description, getItems) {
+  renderExclusionSetting(container, key, name, description, getItems, heatmapKey) {
+    const settings = this.plugin.settings;
+    const card = container.createDiv({ cls: 'inktrace-exclusion-card' });
+    const setting = new Setting(card).setName(name).setDesc(description);
+    const rows = card.createDiv({ cls: 'inktrace-exclusion-rows', attr: { role: 'group', 'aria-label': name } });
+    const details = card.createEl('details', { cls: 'inktrace-exclusion-details' });
+    details.createEl('summary', { text: `批量编辑${name}` });
     let input;
+    let chooseButton;
+    const renderRows = () => {
+      rows.empty();
+      const hidden = new Map(excludedPathList(settings[heatmapKey]).map((path) => [normalizeExcludedPath(path), path]));
+      const paths = new Map(excludedPathList(settings[key]).map((path) => [normalizeExcludedPath(path), path]));
+      const shown = new Map(paths);
+      if (key === 'excludedFiles') {
+        for (const [normalized, path] of hidden) {
+          if (!shown.has(normalized)) shown.set(normalized, path);
+        }
+      }
+      for (const [normalized, path] of shown) {
+        const heatmapOnly = !paths.has(normalized);
+        const row = rows.createDiv({ cls: 'inktrace-exclusion-row' });
+        const pathLabel = row.createDiv({ cls: 'inktrace-exclusion-path' });
+        pathLabel.createSpan({ text: path });
+        if (heatmapOnly) pathLabel.createDiv({ cls: 'setting-item-description', text: '仅隐藏热力图' });
+        const label = row.createEl('label', { cls: 'inktrace-exclusion-visibility' });
+        const checkbox = label.createEl('input', { attr: { type: 'checkbox', 'aria-label': `${path} 在热力图中显示` } });
+        label.createSpan({ text: '在热力图中显示' });
+        checkbox.checked = !hidden.has(normalized);
+        checkbox.addEventListener('change', async () => {
+          const hiddenPaths = excludedPathList(settings[heatmapKey]).filter((value) => normalizeExcludedPath(value) !== normalized);
+          if (!checkbox.checked) hiddenPaths.push(path);
+          settings[heatmapKey] = hiddenPaths.join('\n');
+          this.plugin.refreshHeatmap();
+          if (heatmapOnly) {
+            row.remove();
+            chooseButton.focus();
+          }
+          await this.plugin.saveSettings();
+        });
+      }
+    };
     const save = async (value) => {
-      this.plugin.settings[key] = value;
+      settings[key] = value;
       this.plugin.applyExclusions();
+      renderRows();
       await this.plugin.saveSettings();
     };
-    new Setting(container).setName(name).setDesc(description)
-      .addTextArea((text) => {
-        input = text;
-        text.inputEl.rows = 4;
-        text.inputEl.addClass('inktrace-exclusion-input');
-        text.setValue(this.plugin.settings[key]).onChange(save);
-      })
-      .addButton((button) => button.setButtonText('选择').onClick(() => {
+    setting.addButton((button) => {
+      chooseButton = button.buttonEl;
+      button.setButtonText('选择').onClick(() => {
         new InkTracePathPicker(this.app, getItems(), async (path) => {
-          const paths = excludedPathList(this.plugin.settings[key]);
+          const paths = excludedPathList(settings[key]);
           if (paths.some((value) => normalizeExcludedPath(value) === normalizeExcludedPath(path))) return;
           const value = [...paths, path].join('\n');
           input.setValue(value);
           await save(value);
         }).open();
-      }));
+      });
+    });
+    new Setting(details).setDesc('每行一个仓库相对路径。').addTextArea((text) => {
+      input = text;
+      text.inputEl.rows = 4;
+      text.inputEl.addClass('inktrace-exclusion-input');
+      text.inputEl.setAttribute('aria-label', name);
+      text.setValue(settings[key]).onChange(save);
+    });
+    renderRows();
   }
 
   renderPropertySettings(section) {
     section.empty();
     const settings = this.plugin.settings;
-    section.createEl('h3', { text: '笔记属性' });
+    new Setting(section)
+      .setName('写入 frontmatter 汇总')
+      .setDesc('写作区段结束时，将累计写作时间和最近写作时间写回当前笔记。')
+      .addToggle((toggle) => toggle.setValue(settings.writeFrontmatter).onChange(async (value) => {
+        settings.writeFrontmatter = value;
+        await this.plugin.saveSettings();
+      }));
     let dateFormat = settings.dateFormat;
     let dateLanguage = settings.dateWeekdayLanguage;
     const preview = section.createDiv({ cls: 'setting-item-description' });
@@ -1289,7 +1371,8 @@ class InkTraceSettingTab extends PluginSettingTab {
         settings.moveInlineTags = value;
         await this.plugin.saveSettings();
       }));
-    section.createEl('p', { cls: 'setting-item-description', text: '上下移动调整 YAML 属性顺序。额外属性仅在缺失时添加，默认值支持文本、数字、布尔值、[] 列表及 JSON。已有属性值保留。' });
+    section.createEl('h4', { text: 'YAML 属性与排序' });
+    section.createEl('p', { cls: 'setting-item-description', text: '上下移动调整属性顺序。额外属性仅在缺失时添加，默认值支持文本、数字、布尔值、列表及 JSON。' });
     const order = this.plugin.getPropertyOrder();
     const saveAndRender = async () => {
       await this.plugin.saveSettings();
@@ -1297,7 +1380,7 @@ class InkTraceSettingTab extends PluginSettingTab {
     };
     for (const [index, name] of order.entries()) {
       const extra = settings.extraProperties.find((property) => property.name === name);
-      const row = new Setting(section).setName(name).setDesc(extra ? '额外属性' : 'InkTrace 内置属性');
+      const row = new Setting(section).setName(name).setClass('inktrace-property-order-row');
       if (extra) {
         row.addText((text) => text
           .setPlaceholder('默认值')
@@ -1324,6 +1407,7 @@ class InkTraceSettingTab extends PluginSettingTab {
     let newName = '';
     let newValue = '';
     new Setting(section).setName('添加额外属性')
+      .setClass('inktrace-property-add-row')
       .addText((text) => text.setPlaceholder('属性名称').onChange((value) => { newName = value.trim(); }))
       .addText((text) => text.setPlaceholder('默认值（可留空）').onChange((value) => { newValue = value; }))
       .addButton((button) => button.setButtonText('添加').onClick(async () => {
@@ -1458,7 +1542,7 @@ module.exports = class InkTracePlugin extends Plugin {
     this.registerEvent(this.app.metadataCache.on('changed', (file, _data, cache) => {
       let overviewChanged = false;
       if (isMarkdownFile(file)) {
-        const tracksHeatmap = this.heatmapMetadataActivity && !this.isExcluded(file.path);
+        const tracksHeatmap = this.heatmapMetadataActivity && !this.isExcluded(file.path) && !this.isHeatmapPathExcluded(file.path);
         const tracksSummary = this.summaryFileTags.has(file) && this.includesInVaultSummary(file.path);
         if (tracksHeatmap || tracksSummary) {
           const oldDates = this.noteDates.get(file);
@@ -1489,12 +1573,11 @@ module.exports = class InkTracePlugin extends Plugin {
     }));
     this.registerEvent(this.app.vault.on('modify', (file) => {
       if (!this.heatmapMetadataActivity || !this.settings.includeExcludedInHeatmap ||
-        !isMarkdownFile(file) || !this.isExcluded(file.path)) return;
+        !isMarkdownFile(file) || !this.isExcluded(file.path) || this.isHeatmapPathExcluded(file.path)) return;
       const previous = this.excludedHeatmapDates.get(file);
       const current = this.getFileSystemDates(file);
       if (previous?.created === current.created && previous?.modified === current.modified) return;
-      this.heatmapMetadataActivity = null;
-      this.refreshOverviewViews();
+      this.refreshHeatmap();
     }));
     for (const event of ['create', 'delete']) this.registerEvent(this.app.vault.on(event, (file) => {
       if (!isMarkdownFile(file) && !(file instanceof TFolder)) return;
@@ -2077,7 +2160,17 @@ module.exports = class InkTracePlugin extends Plugin {
   }
 
   includesInHeatmap(path) {
-    return this.settings.includeExcludedInHeatmap || !this.isExcluded(path);
+    return !this.isHeatmapPathExcluded(path) && (this.settings.includeExcludedInHeatmap || !this.isExcluded(path));
+  }
+
+  isHeatmapPathExcluded(path) {
+    const normalized = normalizeExcludedPath(path);
+    if (excludedPathList(this.settings.heatmapExcludedFiles).some((value) => normalizeExcludedPath(value) === normalized)) return true;
+    const hiddenFolders = excludedPathList(this.settings.heatmapExcludedFolders).map(normalizeExcludedPath).filter(Boolean);
+    if (!hiddenFolders.length) return false;
+    const excludedFolders = excludedPathList(this.settings.excludedFolders).map(normalizeExcludedPath);
+    return hiddenFolders.some((folder) => excludedFolders.includes(folder) &&
+      (normalized === folder || normalized.startsWith(`${folder}/`)));
   }
 
   getVaultSummary() {
@@ -2100,7 +2193,7 @@ module.exports = class InkTracePlugin extends Plugin {
       this.heatmapMetadataActivity = new Map();
       for (const file of this.app.vault.getMarkdownFiles()) {
         const excluded = this.isExcluded(file.path);
-        if (excluded && !this.settings.includeExcludedInHeatmap) continue;
+        if (this.isHeatmapPathExcluded(file.path) || (excluded && !this.settings.includeExcludedInHeatmap)) continue;
         const dates = excluded ? this.getFileSystemDates(file) : this.getNoteDates(file);
         if (excluded) this.excludedHeatmapDates.set(file, dates);
         const { created, modified } = dates;
@@ -2123,7 +2216,7 @@ module.exports = class InkTracePlugin extends Plugin {
       return activity.get(date);
     };
     for (const session of this.data.sessions) {
-      if (this.isExcluded(session.filePath)) continue;
+      if (this.isExcluded(session.filePath) || this.isHeatmapPathExcluded(session.filePath)) continue;
       const start = Date.parse(session.start);
       if (!Number.isFinite(start)) continue;
       const lastEdit = Date.parse(session.lastActivityAt || session.start);
@@ -2197,11 +2290,16 @@ module.exports = class InkTracePlugin extends Plugin {
     for (const view of this.timelineViews) if (!view.notePath) view.render();
   }
 
-  async openFile(path) {
+  refreshHeatmap() {
+    this.heatmapMetadataActivity = null;
+    this.refreshOverviewViews();
+  }
+
+  async openFile(path, newTab = false) {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (isMarkdownFile(file)) {
       const workspace = this.app.workspace;
-      const leaf = workspace.getLeaf(false);
+      const leaf = workspace.getLeaf(newTab ? 'tab' : false);
       await (leaf.view.getViewType() === VIEW_TYPE_INKTRACE ? workspace.getLeaf('tab') : leaf).openFile(file);
     }
   }

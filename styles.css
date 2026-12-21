@@ -5,23 +5,275 @@
   user-select: text;
 }
 
-.inktrace-property-settings .setting-item-control {
-  flex-wrap: wrap;
+.inktrace-settings {
+  container: inktrace-settings / inline-size;
+  --inktrace-setting-inset: 16px;
+  --inktrace-setting-controls: clamp(100px, 34cqi, 220px);
+  --inktrace-setting-columns: minmax(0, 1fr) minmax(0, var(--inktrace-setting-controls));
+  --inktrace-setting-divider: var(--background-modifier-border);
+}
+
+.inktrace-settings :is(h2, h3, .inktrace-settings-group > .setting-item-description) {
+  margin-inline: 0;
+  padding-inline: 0;
+}
+
+.inktrace-settings > h2 {
+  font-size: 1.375em;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.inktrace-settings-group {
+  display: grid;
+  gap: 6px;
+  margin-block-start: 22px;
+}
+
+.inktrace-settings-group > h3 {
+  margin-block: 0 2px;
+}
+
+.inktrace-settings-group > h3,
+.inktrace-settings-summary-title {
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.inktrace-settings-group > .setting-item-description {
+  margin-block: 0 4px;
+  max-inline-size: 62ch;
+}
+
+.inktrace-settings-card {
+  box-sizing: border-box;
+  border: 1px solid var(--inktrace-setting-divider);
+  border-radius: 10px;
+  background: var(--background-secondary);
+}
+
+.inktrace-settings-card > :is(.setting-item, .inktrace-exclusion-card) {
+  position: relative;
+}
+
+.inktrace-settings-card > :is(.setting-item, .inktrace-exclusion-card) + :is(.setting-item, .inktrace-exclusion-card)::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: var(--inktrace-setting-inset);
+  border-block-start: 1px solid var(--inktrace-setting-divider);
+}
+
+.inktrace-settings :is(.setting-item, .inktrace-property-panel > summary) {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: var(--inktrace-setting-columns);
+  align-items: center;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 12px var(--inktrace-setting-inset);
+}
+
+.inktrace-settings .setting-item {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.inktrace-settings .setting-item .setting-item-info {
+  min-inline-size: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inktrace-settings .setting-item-name {
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.inktrace-settings .setting-item-description {
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
+}
+
+.inktrace-settings .setting-item .setting-item-control {
+  min-inline-size: 0;
+  margin: 0;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
-.inktrace-property-settings .setting-item-control input {
-  min-width: 0;
-  max-width: 100%;
+.inktrace-settings .setting-item-control :is(input, select, textarea) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
-.inktrace-property-settings .inktrace-date-format-input {
-  width: min(320px, 100%);
+.inktrace-settings .setting-item-control :is(input[type="text"], textarea) {
+  inline-size: 100%;
+}
+
+.inktrace-settings .setting-item-control select {
+  inline-size: auto;
+}
+
+.inktrace-settings .setting-item-control input.inktrace-setting-minutes {
+  inline-size: 64px;
+}
+
+.inktrace-exclusion-rows,
+.inktrace-exclusion-details {
+  margin-inline: calc(var(--inktrace-setting-inset) + 12px) var(--inktrace-setting-inset);
+  max-inline-size: 480px;
+}
+
+.inktrace-exclusion-rows:empty {
+  display: none;
+}
+
+.inktrace-exclusion-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 6px 10px;
+  border-inline-start: 2px solid var(--inktrace-setting-divider);
+}
+
+.inktrace-exclusion-row + .inktrace-exclusion-row {
+  border-block-start: 1px solid var(--inktrace-setting-divider);
+}
+
+.inktrace-exclusion-path {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.inktrace-exclusion-visibility {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.inktrace-exclusion-visibility input {
+  flex: none;
+  margin: 0;
+}
+
+.inktrace-exclusion-details {
+  margin-block: 6px 10px;
+}
+
+.inktrace-exclusion-details > summary {
+  padding-inline: 10px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+
+.inktrace-settings .inktrace-exclusion-details .setting-item {
+  grid-template-columns: minmax(0, 1fr);
+  padding-inline: 10px;
 }
 
 .inktrace-exclusion-input {
-  width: min(280px, 100%);
   resize: vertical;
+}
+
+.inktrace-settings .inktrace-property-panel > summary {
+  padding: 2px 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.inktrace-property-panel > summary::-webkit-details-marker {
+  display: none;
+}
+
+.inktrace-property-panel > summary::after {
+  content: "";
+  justify-self: end;
+  inline-size: 7px;
+  block-size: 7px;
+  margin-inline-end: var(--inktrace-setting-inset);
+  border: solid var(--text-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.inktrace-property-panel[open] > summary::after {
+  transform: rotate(225deg);
+}
+
+.inktrace-property-panel > summary:hover {
+  background: var(--background-modifier-hover);
+}
+
+.inktrace-settings-summary-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.inktrace-property-panel:not([open]) > .inktrace-property-settings {
+  display: none;
+}
+
+.inktrace-property-settings {
+  margin-block-start: 6px;
+}
+
+.inktrace-property-settings h4 {
+  margin-block: 10px 0;
+}
+
+.inktrace-settings .inktrace-property-settings > :is(h4, .setting-item-description) {
+  margin-inline: var(--inktrace-setting-inset);
+  padding-inline: 0;
+}
+
+.inktrace-settings :is(.inktrace-property-order-row, .inktrace-property-add-row) .setting-item-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, 28px);
+}
+
+.inktrace-property-order-row .setting-item-control button:nth-of-type(1) { grid-column: 2; }
+.inktrace-property-order-row .setting-item-control button:nth-of-type(2) { grid-column: 3; }
+.inktrace-property-order-row .setting-item-control button:nth-of-type(3) { grid-column: 4; }
+
+.inktrace-settings .inktrace-property-add-row .setting-item-control {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+
+@container inktrace-settings (max-width: 520px) {
+  .inktrace-settings :is(.inktrace-property-order-row, .inktrace-property-add-row) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container inktrace-settings (max-width: 340px) {
+  .inktrace-settings .setting-item {
+    column-gap: 10px;
+    padding-inline: 12px;
+  }
+
+  .inktrace-settings .inktrace-property-settings > :is(h4, .setting-item-description) {
+    margin-inline: 13px;
+  }
+
+  .inktrace-exclusion-rows,
+  .inktrace-exclusion-details {
+    margin-inline: 20px 12px;
+  }
+
+  .inktrace-exclusion-row {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
 }
 
 .inktrace-view {
@@ -278,9 +530,36 @@
 
 .inktrace-heatmap-note-list {
   flex: 1 1 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: baseline;
+  gap: 4px 10px;
+  max-block-size: 8rem;
+  overflow-y: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.inktrace-heatmap-note-list button.inktrace-heatmap-note {
+  display: inline;
+  height: auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 2px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--link-color);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.inktrace-heatmap-note-list button.inktrace-heatmap-note:hover {
+  color: var(--link-color-hover);
 }
 
 .inktrace-stat-card {
@@ -1189,7 +1468,7 @@
   border-radius: var(--inktrace-inner-radius);
 }
 
-[data-inktrace-theme]:not([data-inktrace-theme="system"]) :is(select, button:not(.inktrace-heatmap-cell, .inktrace-duration-row, .inktrace-gantt-entry button)) {
+[data-inktrace-theme]:not([data-inktrace-theme="system"]) :is(select, button:not(.inktrace-heatmap-cell, .inktrace-heatmap-note, .inktrace-duration-row, .inktrace-gantt-entry button)) {
   border-radius: var(--inktrace-control-radius);
 }
 
