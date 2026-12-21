@@ -99,4 +99,4 @@ npm run build
 - `writing time` 累计编辑事件之间的有效活动时间，不把空闲阈值本身计入有效秒数。只有一次编辑事件的区段无法测量事件间隔，显示为「瞬时编辑」并保留原始记录
 - 自动完成状态需要使用命令手动标记
 
-你可以在 [总结 - lhbacxc - LINUX DO](https://linux.do/u/lhbacxc/summary) 或者 Issues 中进行反馈，同时欢迎提交 PR。
+你可以在 [lhbacxc - LINUX DO](https://linux.do/u/lhbacxc/summary) 或者 Issues 中进行反馈，同时欢迎提交 PR。
