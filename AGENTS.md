@@ -9,6 +9,7 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 - `manifest.json` — Obsidian 插件元数据
 - `src/main.ts` — 追踪逻辑、frontmatter 汇总、命令、设置和时间线视图
 - `src/dates.ts` — 北京时间格式化、旧日期解析和日期属性规范化
+- `src/heatmap-bars.ts` — 立体日历的投影、柱体和月份刻度
 - `src/types.ts` — 写作区段、热力图和 Obsidian 内部接口类型
 - `esbuild.config.mjs` — 打包插件并收集安装文件，输出到 `dist/`
 - `styles.css` — 状态栏、中央弹窗及共用的时间线容器样式
@@ -22,6 +23,9 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 - 时间线支持 1、7、30、90、365 天范围，实时空闲进度默认开启
 - 总览共用横向时间轴并对重叠区段分轨，顶部热力图按北京时间汇总笔记创建和最近修改日期及写作区段。普通笔记的日期优先读取 YAML，缺失时回退到文件系统时间。排除笔记参与热力图时仅取文件系统的创建和修改时间。单篇详情按日期倒序显示双端时长条，使用单篇最长有效时长计算长度和颜色深度，历史图标独立表示快照状态。操作说明见 `README.md`
 - 甘特图缩放通过 Ctrl + 滚轮触发，按时间范围存入插件设置的 `ganttZoom`
+- 写作热力图提供平面、实色立体和斜纹立体，默认使用实色立体，切换后的样式保存在 `heatmapStyle`。三种样式共用每日数据、筛选和详情
+- `heatmapFitWidth` 默认开启，允许三种图表按日期范围和可用宽度放大，窄栏仍可横向滚动
+- 立体柱面透明度按样式独立保存，斜纹默认 60%，实色默认 15%。透明度仅作用于柱面填色
 - 完整写作区段历史存储在插件 `data.json`，笔记 frontmatter 只保存汇总属性
 - frontmatter 使用方案 A 属性名（`date created`、`date modified`、`date completed`、`writing time`、`writing sessions`、`writing status`），三个日期属性的北京时间格式由 `dateFormat`、`dateWeekdayLanguage` 控制。初始化转换日期格式时保留原时间点，额外属性和排列顺序由 `extraProperties`、`propertyOrder` 设置控制，统一经 `queuePropertyWrite` 串行写入。属性说明见 `README.md`
 - 正文标签迁移仅在手动初始化时按 `moveInlineTags` 设置执行，使用 Obsidian 当前文本的标签解析位置并验证原文，通过 `vault.process` 一次性写入 YAML 和正文；插件内部迁移不计入写作时间

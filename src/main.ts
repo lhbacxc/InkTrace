@@ -8,6 +8,7 @@ import {
   DEFAULT_DATE_FORMAT, beijingDateTime, formatDateTime, formatPropertyDate, isValidDateFormat,
   normalizePropertyDate, parseStoredDate
 } from './dates';
+import { createHeatmapBars } from './heatmap-bars';
 
 const VIEW_TYPE_INKTRACE = 'inktrace-timeline-view';
 const LEGACY_PROPERTIES = {
@@ -36,6 +37,15 @@ const TIMELINE_THEMES = {
   contrast: '黑白高对比',
   twilight: '暮紫星夜'
 };
+const HEATMAP_STYLES = {
+  grid: { label: '平面热力图', icon: 'layout-grid' },
+  bars: { label: '实色立体柱状图', icon: 'box' },
+  hatched: { label: '斜纹立体柱状图', icon: 'layers' }
+};
+const HEATMAP_TRANSPARENCY = [
+  { key: 'heatmapHatchedTransparency', label: '斜纹柱面透明度', property: '--inktrace-hatched-transparency' },
+  { key: 'heatmapSolidTransparency', label: '实色柱面透明度', property: '--inktrace-solid-transparency' }
+] as const;
 const DEFAULT_SETTINGS = {
   idleTimeoutMinutes: 5,
   trackingEnabled: true,
@@ -52,6 +62,10 @@ const DEFAULT_SETTINGS = {
   statusCountdownStyle: 'progress',
   timelinePlacement: 'sidebar',
   timelineTheme: 'system',
+  heatmapStyle: 'bars' as keyof typeof HEATMAP_STYLES,
+  heatmapFitWidth: true,
+  heatmapHatchedTransparency: 60,
+  heatmapSolidTransparency: 15,
   extraProperties: DEFAULT_EXTRA_PROPERTIES,
   propertyOrder: DEFAULT_PROPERTY_ORDER,
   dateFormat: DEFAULT_DATE_FORMAT,
@@ -66,7 +80,12 @@ type ScrollPosition = number | 'end';
 type OpenNote = (path: string, newTab?: boolean) => Promise<void>;
 type SnapshotMarkers = Map<string, { session: WritingSession; button: HTMLElement }[]>;
 type HeatmapMetric = { name: string; label: string; value: (day: HeatmapDay) => number };
-type HeatmapCalendar = { scroll: HTMLDivElement; updateActivity: (activity: HeatmapActivity) => void };
+type HeatmapCalendar = {
+  scroll: HTMLDivElement;
+  resize?: (width: number) => void;
+  updateActivity: (activity: HeatmapActivity) => void;
+};
+type HeatmapCell = HTMLButtonElement | SVGGElement;
 type BulkInitializationReport = { initialized: number; skipped: number; movedTags: number; failed: { path: string; error: string }[]; remaining: number };
 type PropertyWriteOptions = { updateSummary?: boolean; markComplete?: boolean; moveTags?: boolean };
 
@@ -362,7 +381,7 @@ class InkTraceTimeline {
   declare notePath?: string | null;
   declare renderedNotePath?: string | null;
   declare renderedDays?: number;
-  declare renderedHeatmapPeriod?: string;
+  declare renderedHeatmapScrollKey?: string;
   declare revision?: number;
   declare liveRows: { session: WritingSession; state: HTMLSpanElement; fill: HTMLSpanElement }[];
   declare sessionColors: Map<string, string>;
@@ -419,10 +438,9 @@ class InkTraceTimeline {
         else positions.set(key, scroll.scrollLeft >= max - 2 ? 'end' : scroll.scrollLeft);
       };
       rememberScroll(gantt, this.ganttScrolls, this.renderedDays);
-      rememberScroll(heatmap, this.heatmapScrolls, this.renderedHeatmapPeriod);
+      rememberScroll(heatmap, this.heatmapScrolls, this.renderedHeatmapScrollKey);
     }
     const scrollPosition = this.ganttScrolls.get(days);
-    const heatmapScroll = this.heatmapScrolls.get(this.heatmapPeriod || 'recent');
     this.renderedDays = days;
     this.renderedNotePath = this.notePath;
     const revision = this.revision = (this.revision || 0) + 1;
@@ -459,7 +477,7 @@ class InkTraceTimeline {
     const tabButton = actions.createEl('button', { attr: { 'aria-label': '在新标签页打开', title: '在新标签页打开' } });
     setIcon(tabButton, 'external-link');
     tabButton.addEventListener('click', () => this.plugin.openTimelineTab(this));
-    this.renderHeatmap(container, heatmapScroll);
+    this.renderHeatmap(container);
     this.renderVaultSummary(container);
     this.renderLivePanel(container);
     this.renderPendingNotes(container);
@@ -524,7 +542,7 @@ class InkTraceTimeline {
     vault.createSpan({ text: '。' });
   }
 
-  renderHeatmap(container: HTMLElement, scrollPosition?: ScrollPosition) {
+  renderHeatmap(container: HTMLElement) {
     const activity = this.plugin.getHeatmapActivity();
     const today = Date.parse(`${moment().utcOffset(480).format('YYYY-MM-DD')}T00:00:00Z`);
     const currentYear = new Date(today).getUTCFullYear();
@@ -544,16 +562,23 @@ class InkTraceTimeline {
     const recentDays = recentPeriods[this.heatmapPeriod];
     const start = recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
     const end = recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
-    const cacheKey = `${this.heatmapPeriod}:${metric.name}:${start}:${end}:${years.join(',')}`;
+    const style = this.plugin.settings.heatmapStyle;
+    const fitWidth = this.plugin.settings.heatmapFitWidth;
+    const scrollKey = `${style}:${fitWidth}:${this.heatmapPeriod}`;
+    const scrollPosition = this.heatmapScrolls.get(scrollKey);
+    const cacheKey = `${scrollKey}:${metric.name}:${start}:${end}:${years.join(',')}`;
+    this.renderedHeatmapScrollKey = scrollKey;
     if (this.heatmapPanel?.key === cacheKey) {
       container.appendChild(this.heatmapPanel.section);
       this.heatmapPanel.calendar.updateActivity(activity);
-      const scroll = this.heatmapPanel.calendar.scroll;
-      this.restoreHeatmapScroll(scroll, scrollPosition);
-      this.renderedHeatmapPeriod = this.heatmapPeriod;
+      this.restoreHeatmapScroll(this.heatmapPanel.calendar, scrollPosition);
       return;
     }
     const section = container.createDiv({ cls: 'inktrace-heatmap' });
+    section.classList.toggle('inktrace-heatmap-fit', fitWidth);
+    for (const { key, property } of HEATMAP_TRANSPARENCY) {
+      section.style.setProperty(property, String(this.plugin.settings[key] / 100));
+    }
     const heading = section.createDiv({ cls: 'inktrace-heatmap-heading' });
     heading.createEl('h3', { text: '写作热力图' });
     const controls = heading.createDiv({ cls: 'inktrace-heatmap-controls' });
@@ -569,27 +594,51 @@ class InkTraceTimeline {
     for (const year of years) periodSelect.createEl('option', { value: String(year), text: `${year} 年` });
     periodSelect.value = this.heatmapPeriod;
     periodSelect.addEventListener('change', () => { this.heatmapPeriod = periodSelect.value; this.render(); });
+    const styles = controls.createDiv({ cls: 'inktrace-heatmap-styles', attr: { role: 'group', 'aria-label': '热力图样式' } });
+    for (const value of Object.keys(HEATMAP_STYLES) as (keyof typeof HEATMAP_STYLES)[]) {
+      const { label, icon } = HEATMAP_STYLES[value];
+      const button = styles.createEl('button', {
+        attr: { type: 'button', 'aria-label': label, title: label, 'aria-pressed': String(value === style), 'data-style': value }
+      });
+      setIcon(button, icon);
+      button.addEventListener('click', async () => {
+        if (this.plugin.settings.heatmapStyle === value) return;
+        this.plugin.settings.heatmapStyle = value;
+        this.plugin.refreshOverviewViews();
+        this.heatmapPanel?.section.querySelector<HTMLButtonElement>(`.inktrace-heatmap-styles [data-style="${value}"]`)?.focus({ preventScroll: true });
+        await this.plugin.saveSettings();
+      });
+    }
     const calendar = this.renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition);
     this.heatmapPanel = { key: cacheKey, section, calendar };
-    this.renderedHeatmapPeriod = this.heatmapPeriod;
   }
 
-  restoreHeatmapScroll(scroll: HTMLElement, position?: ScrollPosition) {
+  restoreHeatmapScroll({ scroll, resize }: HeatmapCalendar, position?: ScrollPosition) {
+    const fit = () => {
+      if (!resize || !scroll.clientWidth) return;
+      const style = getComputedStyle(scroll);
+      resize(scroll.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+    };
     const place = () => { scroll.scrollLeft = typeof position === 'number' ? position : scroll.scrollWidth; };
+    fit();
     place();
     let previousWidth = scroll.clientWidth;
     let previousMax = scroll.scrollWidth - previousWidth;
     this.heatmapMeasuredMax = previousWidth ? previousMax : Infinity;
-    this.heatmapResize = new ResizeObserver(() => {
-      if (!scroll.clientWidth) return;
-      const atEnd = scroll.scrollLeft >= previousMax - 2;
-      if (!previousWidth) place();
-      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
-      previousWidth = scroll.clientWidth;
-      previousMax = scroll.scrollWidth - previousWidth;
-      this.heatmapMeasuredMax = previousMax;
+    const observer = new ResizeObserver(() => {
+      scroll.ownerDocument.defaultView?.requestAnimationFrame(() => {
+        if (this.heatmapResize !== observer || !scroll.isConnected || !scroll.clientWidth) return;
+        const atEnd = scroll.scrollLeft >= previousMax - 2;
+        if (scroll.clientWidth !== previousWidth) fit();
+        if (!previousWidth) place();
+        else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
+        previousWidth = scroll.clientWidth;
+        previousMax = scroll.scrollWidth - previousWidth;
+        this.heatmapMeasuredMax = previousMax;
+      });
     });
-    this.heatmapResize.observe(scroll);
+    this.heatmapResize = observer;
+    observer.observe(scroll);
   }
 
   renderHeatmapCalendar(section: HTMLElement, activity: HeatmapActivity, metric: HeatmapMetric, start: number, end: number, scrollPosition?: ScrollPosition): HeatmapCalendar {
@@ -603,32 +652,46 @@ class InkTraceTimeline {
     let maximumValue = 0;
     const rangeLabel = `${dates[0]} 至 ${dates.at(-1)}`;
     const calendar = section.createDiv({ cls: 'inktrace-heatmap-calendar' });
+    const style = this.plugin.settings.heatmapStyle;
+    const isBars = style !== 'grid';
     section.style.setProperty('--inktrace-heatmap-weeks', String(weeks));
-    const weekdays = calendar.createDiv({ cls: 'inktrace-heatmap-weekdays', attr: { 'aria-hidden': 'true' } });
-    weekdays.createSpan();
-    for (const label of ['一', '', '三', '', '五', '', '日']) weekdays.createSpan({ text: label });
+    if (!isBars) {
+      const weekdays = calendar.createDiv({ cls: 'inktrace-heatmap-weekdays', attr: { 'aria-hidden': 'true' } });
+      weekdays.createSpan();
+      for (const label of ['一', '', '三', '', '五', '', '日']) weekdays.createSpan({ text: label });
+    }
     const scroll = calendar.createDiv({ cls: 'inktrace-heatmap-scroll' });
-    const grid = scroll.createDiv({ cls: 'inktrace-heatmap-grid', attr: { role: 'group', 'aria-label': `${rangeLabel} · ${metric.label}` } });
-    grid.style.setProperty('--inktrace-heatmap-weeks', String(weeks));
+    const label = `${rangeLabel} · ${metric.label}`;
+    const bars = isBars ? createHeatmapBars(scroll, weeks, label, style === 'hatched') : null;
+    const grid = bars?.root ?? scroll.createDiv({ cls: 'inktrace-heatmap-grid', attr: { role: 'group', 'aria-label': label } });
     if (!this.heatmapSelectedDay || !dates.includes(this.heatmapSelectedDay)) {
       this.heatmapSelectedDay = [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
     }
-    let selectedCell: HTMLButtonElement | undefined;
-    const cells = new Map<string, HTMLButtonElement>();
-    const months = new Map();
+    let selectedCell: HeatmapCell | undefined;
+    const cells = new Map<string, HeatmapCell>();
+    const columns = new Map<string, ReturnType<NonNullable<typeof bars>['createCell']>>();
+    const months = new Map<number, string>();
     for (const [index, date] of dates.entries()) {
       const weekday = (offset + index) % 7;
       const week = Math.floor((offset + index) / 7) + 1;
       if (index === 0 || date.endsWith('-01')) months.set(week, `${Number(date.slice(5, 7))}月`);
-      const cell = grid.createEl('button', {
-        cls: 'inktrace-heatmap-cell', attr: { 'data-date': date, 'data-level': '0', 'aria-pressed': String(date === this.heatmapSelectedDay), tabindex: date === this.heatmapSelectedDay ? '0' : '-1' }
-      });
-      cell.style.gridColumn = String(week);
-      cell.style.gridRow = String(weekday + 2);
+      const column = bars?.createCell(week - 1, weekday, date);
+      const cell = column?.cell ?? grid.createEl('button', { cls: 'inktrace-heatmap-cell', attr: { type: 'button', 'data-date': date } });
+      if (column) columns.set(date, column);
+      else {
+        cell.style.gridColumn = String(week);
+        cell.style.gridRow = String(weekday + 2);
+      }
+      cell.setAttribute('aria-pressed', String(date === this.heatmapSelectedDay));
+      cell.tabIndex = date === this.heatmapSelectedDay ? 0 : -1;
       cells.set(date, cell);
       if (date === this.heatmapSelectedDay) selectedCell = cell;
     }
     for (const [week, label] of months) {
+      if (bars) {
+        bars.labelMonth(week - 1, label);
+        continue;
+      }
       const month = grid.createSpan({ cls: 'inktrace-heatmap-month', text: label });
       month.style.gridColumn = `${week} / span ${Math.min(3, weeks - week + 1)}`;
       month.style.gridRow = '1';
@@ -678,28 +741,33 @@ class InkTraceTimeline {
         if (previous && previousMaximum === maximumValue && previous.get(date) === currentActivity.get(date)) continue;
         const day = dayAt(date);
         const value = metric.value(day);
-        const level = value > 0 ? Math.min(4, Math.ceil(value / maximumValue * 4)) : 0;
+        const ratio = maximumValue > 0 ? value / maximumValue : 0;
+        const level = Math.ceil(ratio * 4);
         const activeCount = new Set([...day.created, ...day.edited]).size;
         const label = `${date} · 活跃 ${activeCount} 篇 · 新增 ${day.created.size} 篇 · 编辑 ${day.edited.size} 篇 · ${day.sessions} 个写作区段 · ${formatDuration(day.seconds)}`;
         if (cell.dataset.level !== String(level)) cell.dataset.level = String(level);
-        if (cell.title !== label) {
-          cell.title = label;
+        const column = columns.get(date);
+        column?.setValue(ratio);
+        if (cell.getAttribute('aria-label') !== label) {
+          if (column) column.title.textContent = label;
+          else cell.setAttribute('title', label);
           cell.setAttribute('aria-label', label);
         }
       }
       displayedActivity = currentActivity;
       showDay(this.heatmapSelectedDay);
     };
+    const eventCell = (event: Event) => (event.target as Element | null)?.closest<HeatmapCell>('.inktrace-heatmap-cell');
     grid.addEventListener('mouseover', (event) => {
-      const cell = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.inktrace-heatmap-cell');
-      if (cell) showDay(cell.dataset.date);
+      const cell = eventCell(event);
+      if (cell && !cell.contains((event as MouseEvent).relatedTarget as Node | null)) showDay(cell.dataset.date);
     });
     grid.addEventListener('mouseleave', () => showDay(this.heatmapSelectedDay));
     grid.addEventListener('focusin', (event) => {
       const date = (event.target as HTMLElement | null)?.dataset?.date;
       if (date) showDay(date);
     });
-    const selectDay = (cell: HTMLButtonElement) => {
+    const selectDay = (cell: HeatmapCell) => {
       const date = cell.dataset.date;
       if (!date) return;
       selectedCell?.setAttribute('aria-pressed', 'false');
@@ -711,22 +779,35 @@ class InkTraceTimeline {
       showDay(this.heatmapSelectedDay);
     };
     grid.addEventListener('click', (event) => {
-      const cell = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.inktrace-heatmap-cell');
+      const cell = eventCell(event);
       if (cell) selectDay(cell);
     });
     grid.addEventListener('keydown', (event) => {
       const movements: Partial<Record<string, number>> = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
-      const movement = movements[event.key];
-      const date = (event.target as HTMLElement | null)?.dataset?.date;
-      if (movement === undefined || !date) return;
+      const { key } = event as KeyboardEvent;
+      const movement = movements[key];
+      const focusedCell = eventCell(event);
+      const date = focusedCell?.dataset.date;
+      if (!focusedCell || !date) return;
+      if (bars && (key === 'Enter' || key === ' ')) {
+        event.preventDefault();
+        selectDay(focusedCell);
+        return;
+      }
+      if (movement === undefined) return;
       event.preventDefault();
       const index = Math.max(0, Math.min(dates.length - 1, dates.indexOf(date) + movement));
       const cell = cells.get(dates[index]);
-      if (cell) { selectDay(cell); cell.focus(); }
+      if (cell) {
+        selectDay(cell);
+        cell.focus();
+        if (bars) cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     });
     updateActivity(activity);
-    this.restoreHeatmapScroll(scroll, scrollPosition);
-    return { scroll, updateActivity };
+    const layout = { scroll, updateActivity, resize: this.plugin.settings.heatmapFitWidth ? bars?.resize : undefined };
+    this.restoreHeatmapScroll(layout, scrollPosition);
+    return layout;
   }
 
   renderGantt(container: HTMLElement, sessions: WritingSession[], revision: number, scrollPosition?: ScrollPosition) {
@@ -1224,6 +1305,49 @@ class InkTraceSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
+      .setName('热力图随日期范围缩放')
+      .setDesc('让平面热力图和立体柱状图随所选日期范围铺开。关闭后按常规尺寸显示，窄栏可横向滚动。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.heatmapFitWidth)
+        .onChange(async (value) => {
+          this.plugin.settings.heatmapFitWidth = value;
+          this.plugin.refreshOverviewViews();
+          await this.plugin.saveSettings();
+        }));
+
+    for (const { key, label, property } of HEATMAP_TRANSPARENCY) {
+      const settings = this.plugin.settings;
+      const row = new Setting(containerEl)
+        .setClass('inktrace-transparency-setting')
+        .setName(label)
+        .setDesc('0% 为不透明，100% 为柱面完全透明。柱体轮廓仍然可见。');
+      row.addSlider((slider) => {
+        slider.setLimits(0, 100, 1).setValue(settings[key]);
+        const input = slider.sliderEl;
+        input.setAttribute('aria-label', label);
+        const readout = row.controlEl.createSpan({ cls: 'inktrace-transparency-value' });
+        const updateReadout = (value: number) => {
+          readout.textContent = `${value}%`;
+          input.setAttribute('aria-valuetext', readout.textContent);
+        };
+        const preview = () => {
+          const value = slider.getValue();
+          settings[key] = value;
+          updateReadout(value);
+          for (const view of this.plugin.timelineViews) {
+            view.heatmapPanel?.section.style.setProperty(property, String(value / 100));
+          }
+        };
+        updateReadout(settings[key]);
+        input.addEventListener('input', preview);
+        input.addEventListener('change', async () => {
+          preview();
+          await this.plugin.saveSettings();
+        });
+      });
+    }
+
+    new Setting(containerEl)
       .setName('时间线主题')
       .setDesc('应用于写作总览、单篇笔记详情和文件快照。')
       .addDropdown((dropdown) => dropdown
@@ -1462,6 +1586,12 @@ export default class InkTracePlugin extends Plugin {
     const stored: StoredData = await this.loadData() || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
     if (!Object.hasOwn(TIMELINE_THEMES, this.settings.timelineTheme)) this.settings.timelineTheme = DEFAULT_SETTINGS.timelineTheme;
+    if (!Object.hasOwn(HEATMAP_STYLES, this.settings.heatmapStyle)) this.settings.heatmapStyle = DEFAULT_SETTINGS.heatmapStyle;
+    this.settings.heatmapFitWidth = this.settings.heatmapFitWidth !== false;
+    for (const { key } of HEATMAP_TRANSPARENCY) {
+      const value = this.settings[key];
+      this.settings[key] = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : DEFAULT_SETTINGS[key];
+    }
     if (stored.settings?.excludedFiles === undefined) {
       this.settings.excludedFolders = String(this.settings.excludedFolders || '').split(/[,\r\n]+/).map((path) => path.trim()).filter(Boolean).join('\n');
     }

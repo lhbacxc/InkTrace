@@ -1,6 +1,6 @@
 {
   "name": "inktrace",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Obsidian 写作活动追踪插件",
   "scripts": {

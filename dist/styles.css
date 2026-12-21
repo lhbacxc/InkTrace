@@ -416,6 +416,37 @@
   max-width: 100%;
 }
 
+.inktrace-heatmap-styles {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.inktrace-heatmap .inktrace-heatmap-styles button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.inktrace-heatmap .inktrace-heatmap-styles button[aria-pressed='true'] {
+  background: var(--background-primary);
+  border-color: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.inktrace-heatmap-styles svg { width: 14px; height: 14px; }
+
 .inktrace-heatmap-calendar {
   display: flex;
   align-items: flex-start;
@@ -429,6 +460,18 @@
   display: grid;
   grid-template-rows: 16px repeat(7, var(--inktrace-heatmap-cell));
   gap: var(--inktrace-heatmap-gap);
+}
+
+.inktrace-heatmap-fit .inktrace-heatmap-calendar { container-type: inline-size; }
+
+.inktrace-heatmap-fit :is(.inktrace-heatmap-weekdays, .inktrace-heatmap-grid) {
+  --inktrace-heatmap-row: clamp(11px, calc((100cqi - 21px) / var(--inktrace-heatmap-weeks) - var(--inktrace-heatmap-gap)), 36px);
+  grid-template-rows: 16px repeat(7, var(--inktrace-heatmap-row));
+}
+
+.inktrace-heatmap-fit .inktrace-heatmap-grid {
+  grid-template-columns: repeat(var(--inktrace-heatmap-weeks), minmax(11px, 1fr));
+  width: max(100%, calc(var(--inktrace-heatmap-weeks) * (11px + var(--inktrace-heatmap-gap)) - var(--inktrace-heatmap-gap)));
 }
 
 .inktrace-heatmap-weekdays {
@@ -471,6 +514,11 @@
   background: var(--inktrace-heat-0, color-mix(in srgb, var(--text-muted) 13%, var(--background-primary)));
 }
 
+.inktrace-heatmap-fit .inktrace-heatmap-grid button.inktrace-heatmap-cell {
+  width: 100%;
+  height: var(--inktrace-heatmap-row);
+}
+
 .inktrace-heatmap [data-level='1'] {
   background: var(--inktrace-heat-1, color-mix(in srgb, var(--interactive-accent) 25%, var(--background-primary))) !important;
 }
@@ -486,6 +534,73 @@
 .inktrace-heatmap [data-level='4'] {
   background: var(--inktrace-heat-4, var(--interactive-accent)) !important;
 }
+
+.inktrace-heatmap-bars {
+  --inktrace-bar-fill-opacity: calc(1 - var(--inktrace-solid-transparency, 0.15));
+  display: block;
+  max-width: none;
+}
+
+.inktrace-heatmap-bars-hatched {
+  --inktrace-bar-fill-opacity: calc(1 - var(--inktrace-hatched-transparency, 0.60));
+}
+
+.inktrace-transparency-value {
+  min-inline-size: 4ch;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.inktrace-transparency-setting .slider-value { display: none; }
+
+.inktrace-heatmap-bars text {
+  fill: var(--text-muted);
+  font-family: var(--font-interface);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.inktrace-heatmap-bars text[hidden] { display: none; }
+
+.inktrace-heatmap-bar {
+  --bar-color: var(--inktrace-heat-0, color-mix(in srgb, var(--text-muted) 11%, var(--background-primary)));
+  cursor: pointer;
+}
+
+.inktrace-bar-ground {
+  fill: var(--inktrace-heat-0, color-mix(in srgb, var(--text-muted) 11%, var(--background-primary)));
+  pointer-events: none;
+}
+
+.inktrace-heatmap-bar[data-level='1'] { --bar-color: var(--inktrace-heat-1, color-mix(in srgb, var(--interactive-accent) 25%, var(--background-primary))); }
+.inktrace-heatmap-bar[data-level='2'] { --bar-color: var(--inktrace-heat-2, color-mix(in srgb, var(--interactive-accent) 45%, var(--background-primary))); }
+.inktrace-heatmap-bar[data-level='3'] { --bar-color: var(--inktrace-heat-3, color-mix(in srgb, var(--interactive-accent) 68%, var(--background-primary))); }
+.inktrace-heatmap-bar[data-level='4'] { --bar-color: var(--inktrace-heat-4, var(--interactive-accent)); }
+
+.inktrace-heatmap-bar path:not(.inktrace-bar-hatch) {
+  fill-opacity: var(--inktrace-bar-fill-opacity);
+  stroke: color-mix(in srgb, var(--text-normal) 38%, var(--bar-color));
+  stroke-width: 0.5;
+  stroke-linejoin: round;
+}
+
+.inktrace-heatmap-bar .inktrace-bar-top { fill: color-mix(in srgb, var(--bar-color) 76%, var(--background-primary)); }
+.inktrace-heatmap-bar .inktrace-bar-front { fill: var(--bar-color); }
+.inktrace-heatmap-bar .inktrace-bar-side { fill: color-mix(in srgb, var(--bar-color) 75%, var(--text-normal)); }
+.inktrace-heatmap-bar.is-empty .inktrace-bar-top { fill: transparent; stroke: none; }
+
+.inktrace-heatmap-bar:is(:hover, :focus-visible, [aria-pressed='true']) path:not(.inktrace-bar-hatch) {
+  stroke: var(--text-normal);
+  stroke-width: 1;
+}
+
+.inktrace-heatmap-bar.is-empty:is(:hover, :focus-visible, [aria-pressed='true']) .inktrace-bar-top {
+  stroke: var(--text-normal);
+}
+
+.inktrace-bar-hatch { pointer-events: none; }
+.inktrace-heatmap-bar.is-empty .inktrace-bar-hatch { display: none; }
+.inktrace-bar-hatch-line { fill: none; stroke: var(--text-normal); stroke-width: 0.55; opacity: 0.42; }
 
 .inktrace-heatmap-grid button.inktrace-heatmap-cell:hover,
 .inktrace-heatmap-grid button.inktrace-heatmap-cell:focus-visible,
