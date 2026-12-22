@@ -18,6 +18,7 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 
 ## 开发约定
 
+- 代码索引使用 CodeGraph。首次在仓库根目录运行 `codegraph init --yes`，查询时向 CodeGraph MCP 传入当前项目路径。本地索引 `.codegraph/` 由 Git 忽略
 - 文本文件使用 UTF-8
 - npm 依赖用于开发和构建，`obsidian` 由宿主提供。维护 `src/` 中的源码，使用 `npm run build` 更新仓库跟踪的三个 `dist/` 安装文件。打包发布时将这三个文件分别上传为 GitHub Release 附件，标签使用与 `manifest.json` 一致的版本号
 - 空闲阈值默认 5 分钟

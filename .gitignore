@@ -11,6 +11,7 @@ node_modules/
 !/dist/styles.css
 .vscode/
 .idea/
+/.codegraph/
 .DS_Store
 Thumbs.db
 Desktop.ini
