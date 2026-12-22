@@ -23,17 +23,17 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 - npm 依赖用于开发和构建，`obsidian` 由宿主提供。维护 `src/` 中的源码，使用 `npm run build` 更新仓库跟踪的三个 `dist/` 安装文件。打包发布时将这三个文件分别上传为 GitHub Release 附件，标签使用与 `manifest.json` 一致的版本号
 - 空闲阈值默认 5 分钟
 - 时间线支持 1、7、30、90、365 天范围，实时空闲进度默认开启
-- 总览共用横向时间轴并对重叠区段分轨，顶部热力图按北京时间汇总笔记创建和最近修改日期及写作区段。普通笔记的日期优先读取 YAML，缺失时回退到文件系统时间。排除笔记参与热力图时仅取文件系统的创建和修改时间。单篇详情按日期倒序显示双端时长条，使用单篇最长有效时长计算长度和颜色深度，历史图标独立表示快照状态。操作说明见 `README.md`
+- 总览共用横向时间轴并对重叠区段分轨，顶部热力图按北京时间汇总笔记创建和最近修改日期及写作区段。普通笔记的日期优先读取 YAML，缺失时回退到文件系统时间。排除笔记参与热力图时默认取文件系统的创建和修改时间，支持按排除路径指定 YAML 属性。单篇详情按日期倒序显示双端时长条，使用单篇最长有效时长计算长度和颜色深度，历史图标独立表示快照状态。操作说明见 `README.md`
 - 甘特图缩放通过 Ctrl + 滚轮触发，按时间范围存入插件设置的 `ganttZoom`
-- 写作热力图提供平面、实色立体和斜纹立体，默认使用实色立体，切换后的样式保存在 `heatmapStyle`。三种样式共用每日数据、筛选和详情
+- 写作热力图提供平面、实色立体和斜纹立体，默认使用实色立体，切换后的样式保存在 `heatmapStyle`。三种样式共用每日数据、筛选和详情，全部时间从最早有效活动日期开始按自然年纵向排列，共用统计指标的颜色与柱高比例，点击年度或具体日期进入单年视图
 - `heatmapFitWidth` 默认开启，允许三种图表按日期范围和可用宽度放大，窄栏仍可横向滚动
 - 立体柱面透明度按样式独立保存，斜纹默认 60%，实色默认 15%。透明度仅作用于柱面填色
-- 完整写作区段历史存储在插件 `data.json`，笔记 frontmatter 只保存汇总属性
+- 完整写作区段历史和设置存储在插件 `data.json`，笔记 frontmatter 保存汇总属性，热力图动态计算。删除笔记或文件夹时清理对应区段，手动刷新补充清理不存在的笔记；文件或文件夹重命名保留历史记录
 - frontmatter 使用方案 A 属性名（`date created`、`date modified`、`date completed`、`writing time`、`writing sessions`、`writing status`），三个日期属性的北京时间格式由 `dateFormat`、`dateWeekdayLanguage` 控制。初始化转换日期格式时保留原时间点，额外属性和排列顺序由 `extraProperties`、`propertyOrder` 设置控制，统一经 `queuePropertyWrite` 串行写入。属性说明见 `README.md`
 - 单篇和批量初始化命令通过确认页选择本次 YAML 字段对应关系。已有目标值优先保留，标签和别名合并去重，缺失、空白或不适用的来源继续使用默认规则
 - 正文标签迁移仅在手动初始化时按 `moveInlineTags` 设置执行，使用 Obsidian 当前文本的标签解析位置并验证原文，通过 `vault.process` 一次性写入 YAML 和正文；插件内部迁移不计入写作时间
 - 缺失的创建和修改日期使用写入前 `vault.adapter.stat` 返回的文件系统时间；属性初始化、追踪、属性写入、待完成列表和写作时间线遵守 `excludedFiles`、`excludedFolders` 路径规则（每行一个相对路径），排除不删除既有写作记录。仓库概况和热力图分别通过 `includeExcludedInVaultSummary`、`includeExcludedInHeatmap` 控制排除路径是否参与统计，默认均开启
-- 排除路径的逐项热力图显示设置通过 `heatmapExcludedFiles` 和 `heatmapExcludedFolders` 保存未勾选的文件和文件夹。已有的热力图专用文件规则统一显示在「排除文件」列表，恢复勾选即可取消该规则。文件夹规则适用于仍在排除列表中的文件夹及其后代。关闭 `includeExcludedInHeatmap` 会隐藏全部排除路径。每日详情中的原笔记通过 Obsidian 新标签页打开
+- 排除路径的逐项热力图显示设置通过 `heatmapExcludedFiles` 和 `heatmapExcludedFolders` 保存未勾选的文件和文件夹。`heatmapDateSources` 保存各排除路径的创建、修改日期 YAML 字段名，精确文件或最具体的文件夹规则优先，空值、缺失和不可解析的日期分别回退到文件系统时间；应用设置时通过 Notice 提示配置字段的具体回退结果，元数据变更和文件增删触发统计更新。已有的热力图专用文件规则统一显示在「排除文件」列表，恢复勾选即可取消该规则。文件夹规则适用于仍在排除列表中的文件夹及其后代。关闭 `includeExcludedInHeatmap` 会隐藏全部排除路径。每日详情中的原笔记通过 Obsidian 新标签页打开
 - 只改变 frontmatter 的操作不计入写作区段。单篇日期变更增量更新热力图，手动刷新经属性写入队列校正日期。行为说明见 `README.md`
 - 文件恢复读取集中在 `getFileRecovery` 与 `readSnapshots`，使用只读事务。内部接口不可用时保留时间线和区段预览
 
@@ -41,4 +41,5 @@ InkTrace 是一个使用 TypeScript 和 esbuild 的 Obsidian 插件，记录 Mar
 
 - 使用 `npm ci` 安装开发依赖，`npm run check` 执行严格类型检查，`npm run build` 检查并生成安装文件，`npm run dev` 监听源码和安装文件
 - 将 `dist/` 中的三个安装文件复制到 vault 的 `.obsidian/plugins/inktrace/` 后，在 Obsidian 中启用插件进行端到端验证
-- 桌面端开启 CLI 后，可用 `obsidian plugin:reload id=inktrace` 重载，用 `obsidian command id=inktrace:open-timeline` 打开时间线
+- 首先查看是否开启了 obsidian cli，如果开启，可用 `obsidian plugin:reload id=inktrace` 重载，用 `obsidian command id=inktrace:open-timeline` 打开时间线
+    没有开启时，建议用户在 obsidian 设置中开启 cli 功能，然后再进行下一步的测试。

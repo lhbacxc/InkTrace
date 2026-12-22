@@ -135,8 +135,9 @@ var DAY_DEPTH = 8;
 var MAX_HEIGHT = 64;
 var PADDING = 8;
 var patternSequence = 0;
-function createHeatmapBars(scroll, weeks, label, hatched) {
+function createHeatmapBars(scroll, weeks, label, hatched, compact = false) {
   const baseWidth = 2 * PADDING + weeks * WEEK_WIDTH + 7 * DAY_SKEW;
+  const compression = compact ? 0.7 : 1;
   let width = 0;
   let scale = 1;
   let heightScale = 1;
@@ -163,7 +164,7 @@ function createHeatmapBars(scroll, weeks, label, hatched) {
   const labelLayer = svg.createSvg("g", { attr: { "aria-hidden": "true" } });
   const positionLabel = (week, text) => {
     text.setAttribute("x", String(PADDING + week * step));
-    text.setAttribute("y", String(topOffset + (week * WEEK_SLOPE + 7 * DAY_DEPTH) * scale + 15));
+    text.setAttribute("y", String(topOffset + (week * WEEK_SLOPE + 7 * DAY_DEPTH) * scale * compression + 15));
   };
   const layoutLabels = () => {
     let nextWeek = Infinity;
@@ -179,10 +180,10 @@ function createHeatmapBars(scroll, weeks, label, hatched) {
     if (width === nextWidth) return;
     width = nextWidth;
     scale = Math.min(2, Math.sqrt(width / baseWidth));
-    heightScale = 1 + (scale - 1) * 0.75;
+    heightScale = (1 + (scale - 1) * 0.75) * compression;
     step = (width - 2 * PADDING - 7 * DAY_SKEW * scale) / weeks;
     topOffset = MAX_HEIGHT * heightScale + 6;
-    const height = Math.ceil(topOffset + (weeks * WEEK_SLOPE + 7 * DAY_DEPTH) * scale + 25);
+    const height = Math.ceil(topOffset + (weeks * WEEK_SLOPE + 7 * DAY_DEPTH) * scale * compression + 25);
     svg.setAttribute("width", String(width));
     svg.setAttribute("height", String(height));
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
@@ -216,7 +217,7 @@ function createHeatmapBars(scroll, weeks, label, hatched) {
       const near = 0.84;
       let ratio = 0;
       let footprint = "";
-      const project = (u, v, z = 0) => `${(PADDING + (7 - weekday - v) * DAY_SKEW * scale + (week + u) * step).toFixed(2)},${(topOffset + ((week + u) * WEEK_SLOPE + (weekday + v) * DAY_DEPTH) * scale - z).toFixed(2)}`;
+      const project = (u, v, z = 0) => `${(PADDING + (7 - weekday - v) * DAY_SKEW * scale + (week + u) * step).toFixed(2)},${(topOffset + ((week + u) * WEEK_SLOPE + (weekday + v) * DAY_DEPTH) * scale * compression - z).toFixed(2)}`;
       const drawColumn = () => {
         const height = ratio > 0 ? Math.max(2, Math.round(ratio * MAX_HEIGHT * heightScale)) : 0;
         cell.classList.toggle("is-empty", height === 0);
@@ -376,6 +377,7 @@ var DEFAULT_SETTINGS = {
   excludedFiles: "",
   heatmapExcludedFiles: "",
   heatmapExcludedFolders: "",
+  heatmapDateSources: [],
   includeExcludedInVaultSummary: true,
   includeExcludedInHeatmap: true,
   showIdleProgress: true,
@@ -682,7 +684,7 @@ var InkTraceTimeline = class {
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
     this.heatmapPanel?.calendar.hideDetailTooltip();
-    if (this.notePath && this.plugin.isExcluded(this.notePath)) this.notePath = null;
+    if (this.notePath && (this.plugin.isExcluded(this.notePath) || !isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(this.notePath)))) this.notePath = null;
     const days = this.plugin.settings.timelineDays;
     const previousScroll = this.host.scrollTop;
     const samePage = this.renderedNotePath === this.notePath;
@@ -801,7 +803,12 @@ var InkTraceTimeline = class {
     const activity = this.plugin.getHeatmapActivity();
     const today = Date.parse(`${(0, import_obsidian3.moment)().utcOffset(480).format("YYYY-MM-DD")}T00:00:00Z`);
     const currentYear = new Date(today).getUTCFullYear();
-    const years = [.../* @__PURE__ */ new Set([currentYear, ...[...activity.keys()].map((date) => Number(date.slice(0, 4)))])].filter((year) => year <= currentYear).sort((a, b) => b - a);
+    const firstActivity = [...activity.keys()].reduce((first, date) => {
+      const timestamp = Date.parse(`${date}T00:00:00Z`);
+      return Number.isFinite(timestamp) ? Math.min(first, timestamp) : first;
+    }, today);
+    const firstYear = new Date(firstActivity).getUTCFullYear();
+    const years = Array.from({ length: currentYear - firstYear + 1 }, (_, index) => currentYear - index);
     const metrics = [
       { name: "active", label: "\u6D3B\u8DC3\u7B14\u8BB0", value: (day) => (/* @__PURE__ */ new Set([...day.created, ...day.edited])).size },
       { name: "created", label: "\u65B0\u589E\u7B14\u8BB0", value: (day) => day.created.size },
@@ -811,11 +818,12 @@ var InkTraceTimeline = class {
     ];
     const period = this.heatmapPeriod || "recent";
     const recentPeriods = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
-    this.heatmapPeriod = recentPeriods[period] || years.includes(Number(period)) ? period : "recent";
+    this.heatmapPeriod = period === "all" || recentPeriods[period] || years.includes(Number(period)) ? period : "recent";
     const metric = metrics.find((entry) => entry.name === this.heatmapMetric) || metrics[0];
+    const allTime = this.heatmapPeriod === "all";
     const recentDays = recentPeriods[this.heatmapPeriod];
-    const start = recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
-    const end = recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
+    const start = allTime ? firstActivity : recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
+    const end = allTime || recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
     const style = this.plugin.settings.heatmapStyle;
     const fitWidth = this.plugin.settings.heatmapFitWidth;
     const scrollKey = `${style}:${fitWidth}:${this.heatmapPeriod}`;
@@ -825,7 +833,7 @@ var InkTraceTimeline = class {
     if (this.heatmapPanel?.key === cacheKey) {
       container.appendChild(this.heatmapPanel.section);
       this.heatmapPanel.calendar.updateActivity(activity);
-      this.restoreHeatmapScroll(this.heatmapPanel.calendar, scrollPosition);
+      this.restoreHeatmapScroll(this.heatmapPanel.calendar, allTime ? scrollPosition ?? 0 : scrollPosition);
       return;
     }
     const section = container.createDiv({ cls: "inktrace-heatmap" });
@@ -848,6 +856,7 @@ var InkTraceTimeline = class {
     const periodSelect = periodControl.createEl("select", { attr: { "aria-label": "\u70ED\u529B\u56FE\u65E5\u671F\u8303\u56F4" } });
     (0, import_obsidian3.setIcon)(periodControl.createSpan({ cls: "inktrace-range-chevron", attr: { "aria-hidden": "true" } }), "chevron-down");
     for (const [value, days] of Object.entries(recentPeriods)) periodSelect.createEl("option", { value, text: `\u6700\u8FD1 ${days} \u5929` });
+    periodSelect.createEl("option", { value: "all", text: "\u5168\u90E8\u65F6\u95F4" });
     for (const year of years) periodSelect.createEl("option", { value: String(year), text: `${year} \u5E74` });
     periodSelect.value = this.heatmapPeriod;
     periodSelect.addEventListener("change", () => {
@@ -869,8 +878,47 @@ var InkTraceTimeline = class {
         await this.plugin.saveSettings();
       });
     }
-    const calendar = this.renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition);
+    const calendar = allTime ? this.renderHeatmapYears(section, activity, metric, years, firstActivity, today, scrollPosition) : this.renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition);
     this.heatmapPanel = { key: cacheKey, section, calendar };
+  }
+  renderHeatmapYears(section, activity, metric, years, firstActivity, today, position) {
+    const scroll = section.createDiv({ cls: ["inktrace-heatmap-scroll", "inktrace-heatmap-years"] });
+    const calendars = years.map((year) => {
+      const row = scroll.createDiv({ cls: "inktrace-heatmap-year", attr: { "data-year": String(year) } });
+      const openYear = (date) => {
+        this.heatmapSelectedDay = date;
+        this.heatmapPeriod = String(year);
+        this.render();
+      };
+      const heading = row.createEl("button", { cls: "inktrace-heatmap-year-heading", attr: { type: "button", "aria-label": `\u67E5\u770B ${year} \u5E74\u8BE6\u60C5` } });
+      heading.createSpan({ text: `${year} \u5E74` });
+      (0, import_obsidian3.setIcon)(heading.createSpan(), "chevron-right");
+      row.addEventListener("click", (event) => openYear(event.target?.closest(".inktrace-heatmap-cell")?.dataset.date));
+      return this.renderHeatmapCalendar(row, activity, metric, Math.max(firstActivity, Date.UTC(year, 0, 1)), Math.min(today, Date.UTC(year, 11, 31)), void 0, year);
+    });
+    const first = new Date(firstActivity).toISOString().slice(0, 10);
+    this.renderHeatmapLegend(section, `${first} \u81F3 ${new Date(today).toISOString().slice(0, 10)}`);
+    const updateActivity = (next) => {
+      const maximum = [...next.entries()].reduce((max, [date, day]) => Date.parse(`${date}T00:00:00Z`) <= today ? Math.max(max, metric.value(day)) : max, 0);
+      for (const calendar of calendars) calendar.updateActivity(next, maximum);
+    };
+    const layout = {
+      scroll,
+      updateActivity,
+      hideDetailTooltip: () => calendars.forEach((calendar) => calendar.hideDetailTooltip()),
+      resize: this.plugin.settings.heatmapFitWidth ? (width) => calendars.forEach((calendar) => calendar.resize?.(width - 4)) : void 0
+    };
+    updateActivity(activity);
+    this.restoreHeatmapScroll(layout, position ?? 0);
+    return layout;
+  }
+  renderHeatmapLegend(section, rangeLabel) {
+    const footer = section.createDiv({ cls: "inktrace-heatmap-footer" });
+    footer.createSpan({ cls: "inktrace-heatmap-range", text: rangeLabel });
+    const legend = footer.createDiv({ cls: "inktrace-heatmap-legend", attr: { "aria-label": "\u989C\u8272\u4ECE\u6D45\u5230\u6DF1\u8868\u793A\u6D3B\u52A8\u91CF\u589E\u52A0" } });
+    legend.createSpan({ text: "\u5C11" });
+    for (let level = 0; level <= 4; level++) legend.createSpan({ cls: "inktrace-heatmap-swatch", attr: { "data-level": String(level) } });
+    legend.createSpan({ text: "\u591A" });
   }
   restoreHeatmapScroll({ scroll, resize }, position) {
     const fit = () => {
@@ -901,13 +949,17 @@ var InkTraceTimeline = class {
     this.heatmapResize = observer;
     observer.observe(scroll);
   }
-  renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition) {
+  renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition, annualYear) {
     const empty = { created: /* @__PURE__ */ new Set(), edited: /* @__PURE__ */ new Set(), seconds: 0, sessions: 0 };
     let currentActivity = activity;
     const dayAt = (date) => currentActivity.get(date) || empty;
-    const offset = (new Date(start).getUTCDay() + 6) % 7;
+    const calendarStart = annualYear === void 0 ? start : Date.UTC(annualYear, 0, 1);
+    const initialWeekday = (new Date(calendarStart).getUTCDay() + 6) % 7;
+    const offset = initialWeekday + Math.round((start - calendarStart) / DAY_MS);
     const days = Math.round((end - start) / DAY_MS) + 1;
-    const weeks = Math.ceil((offset + days) / 7);
+    const annual = annualYear !== void 0;
+    const layoutDays = annualYear === void 0 ? days : Math.round((Date.UTC(annualYear + 1, 0, 1) - calendarStart) / DAY_MS);
+    const weeks = Math.ceil((initialWeekday + layoutDays) / 7);
     const dates = Array.from({ length: days }, (_, index) => new Date(start + index * DAY_MS).toISOString().slice(0, 10));
     let maximumValue = 0;
     const rangeLabel = `${dates[0]} \u81F3 ${dates.at(-1)}`;
@@ -922,9 +974,9 @@ var InkTraceTimeline = class {
     }
     const scroll = calendar.createDiv({ cls: "inktrace-heatmap-scroll" });
     const label = `${rangeLabel} \xB7 ${metric.label}`;
-    const bars = isBars ? createHeatmapBars(scroll, weeks, label, style === "hatched") : null;
+    const bars = isBars ? createHeatmapBars(scroll, weeks, label, style === "hatched", Boolean(annual)) : null;
     const grid = bars?.root ?? scroll.createDiv({ cls: "inktrace-heatmap-grid", attr: { role: "group", "aria-label": label } });
-    if (!this.heatmapSelectedDay || !dates.includes(this.heatmapSelectedDay)) {
+    if (!annual && (!this.heatmapSelectedDay || !dates.includes(this.heatmapSelectedDay))) {
       this.heatmapSelectedDay = [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
     }
     let selectedCell;
@@ -942,8 +994,8 @@ var InkTraceTimeline = class {
         cell.style.gridColumn = String(week);
         cell.style.gridRow = String(weekday + 2);
       }
-      cell.setAttribute("aria-pressed", String(date === this.heatmapSelectedDay));
-      cell.tabIndex = date === this.heatmapSelectedDay ? 0 : -1;
+      cell.setAttribute("aria-pressed", String(!annual && date === this.heatmapSelectedDay));
+      cell.tabIndex = !annual && date === this.heatmapSelectedDay ? 0 : -1;
       cells.set(date, cell);
       if (date === this.heatmapSelectedDay) selectedCell = cell;
     }
@@ -956,12 +1008,32 @@ var InkTraceTimeline = class {
       month.style.gridColumn = `${week} / span ${Math.min(3, weeks - week + 1)}`;
       month.style.gridRow = "1";
     }
-    const footer = section.createDiv({ cls: "inktrace-heatmap-footer" });
-    footer.createSpan({ cls: "inktrace-heatmap-range", text: rangeLabel });
-    const legend = footer.createDiv({ cls: "inktrace-heatmap-legend", attr: { "aria-label": "\u989C\u8272\u4ECE\u6D45\u5230\u6DF1\u8868\u793A\u6D3B\u52A8\u91CF\u589E\u52A0" } });
-    legend.createSpan({ text: "\u5C11" });
-    for (let level = 0; level <= 4; level++) legend.createSpan({ cls: "inktrace-heatmap-swatch", attr: { "data-level": String(level) } });
-    legend.createSpan({ text: "\u591A" });
+    const paintCells = (nextActivity, sharedMaximum) => {
+      currentActivity = nextActivity;
+      maximumValue = sharedMaximum ?? dates.reduce((max, date) => Math.max(max, metric.value(dayAt(date))), 0);
+      for (const [date, cell] of cells) {
+        const day = dayAt(date);
+        const value = metric.value(day);
+        const ratio = maximumValue > 0 ? value / maximumValue : 0;
+        const level = Math.ceil(ratio * 4);
+        const activeCount = (/* @__PURE__ */ new Set([...day.created, ...day.edited])).size;
+        const label2 = `${date} \xB7 \u6D3B\u8DC3 ${activeCount} \u7BC7 \xB7 \u65B0\u589E ${day.created.size} \u7BC7 \xB7 \u7F16\u8F91 ${day.edited.size} \u7BC7 \xB7 ${day.sessions} \u4E2A\u5199\u4F5C\u533A\u6BB5 \xB7 ${formatDuration(day.seconds)}`;
+        if (cell.dataset.level !== String(level)) cell.dataset.level = String(level);
+        const column = columns.get(date);
+        column?.setValue(ratio);
+        if (cell.getAttribute("aria-label") !== label2) {
+          if (column) column.title.textContent = label2;
+          else cell.setAttribute("title", label2);
+          cell.setAttribute("aria-label", label2);
+        }
+      }
+    };
+    const eventCell = (event) => event.target?.closest(".inktrace-heatmap-cell");
+    if (annual) {
+      return { scroll, updateActivity: paintCells, hideDetailTooltip: () => {
+      }, resize: bars?.resize };
+    }
+    this.renderHeatmapLegend(section, rangeLabel);
     const detail = section.createDiv({ cls: "inktrace-heatmap-detail", attr: { "aria-live": "polite" } });
     let detailTooltip = null;
     let detailTooltipTimer = 0;
@@ -1056,33 +1128,10 @@ var InkTraceTimeline = class {
         button.addEventListener("click", () => this.openFile(path, true));
       }
     };
-    let displayedActivity = null;
     const updateActivity = (nextActivity) => {
-      const previous = displayedActivity;
-      const previousMaximum = maximumValue;
-      currentActivity = nextActivity;
-      maximumValue = dates.reduce((max, date) => Math.max(max, metric.value(dayAt(date))), 0);
-      for (const [date, cell] of cells) {
-        if (previous && previousMaximum === maximumValue && previous.get(date) === currentActivity.get(date)) continue;
-        const day = dayAt(date);
-        const value = metric.value(day);
-        const ratio = maximumValue > 0 ? value / maximumValue : 0;
-        const level = Math.ceil(ratio * 4);
-        const activeCount = (/* @__PURE__ */ new Set([...day.created, ...day.edited])).size;
-        const label2 = `${date} \xB7 \u6D3B\u8DC3 ${activeCount} \u7BC7 \xB7 \u65B0\u589E ${day.created.size} \u7BC7 \xB7 \u7F16\u8F91 ${day.edited.size} \u7BC7 \xB7 ${day.sessions} \u4E2A\u5199\u4F5C\u533A\u6BB5 \xB7 ${formatDuration(day.seconds)}`;
-        if (cell.dataset.level !== String(level)) cell.dataset.level = String(level);
-        const column = columns.get(date);
-        column?.setValue(ratio);
-        if (cell.getAttribute("aria-label") !== label2) {
-          if (column) column.title.textContent = label2;
-          else cell.setAttribute("title", label2);
-          cell.setAttribute("aria-label", label2);
-        }
-      }
-      displayedActivity = currentActivity;
+      paintCells(nextActivity);
       showDay(this.heatmapSelectedDay);
     };
-    const eventCell = (event) => event.target?.closest(".inktrace-heatmap-cell");
     grid.addEventListener("mouseover", (event) => {
       const cell = eventCell(event);
       if (cell && !cell.contains(event.relatedTarget)) showDay(cell.dataset.date);
@@ -1727,7 +1776,7 @@ var InkTraceSettingTab = class extends import_obsidian3.PluginSettingTab {
     );
     for (const [key, name, description] of [
       ["includeExcludedInVaultSummary", "\u4ED3\u5E93\u6982\u51B5\u7EDF\u8BA1\u6392\u9664\u8DEF\u5F84", "\u5F00\u542F\u540E\uFF0C\u6392\u9664\u7684\u7B14\u8BB0\u4E5F\u53C2\u4E0E\u4F7F\u7528\u5929\u6570\u3001\u7B14\u8BB0\u6570\u91CF\u548C\u6807\u7B7E\u6570\u91CF\u7EDF\u8BA1\u3002"],
-      ["includeExcludedInHeatmap", "\u70ED\u529B\u56FE\u7EDF\u8BA1\u6392\u9664\u8DEF\u5F84", "\u5F00\u542F\u540E\uFF0C\u52FE\u9009\u663E\u793A\u7684\u6392\u9664\u7B14\u8BB0\u6309\u6587\u4EF6\u7CFB\u7EDF\u7684\u521B\u5EFA\u548C\u4FEE\u6539\u65F6\u95F4\u8BA1\u5165\u70ED\u529B\u56FE\u3002\u5173\u95ED\u540E\u9690\u85CF\u6240\u6709\u6392\u9664\u8DEF\u5F84\u3002"]
+      ["includeExcludedInHeatmap", "\u70ED\u529B\u56FE\u7EDF\u8BA1\u6392\u9664\u8DEF\u5F84", "\u5F00\u542F\u540E\uFF0C\u52FE\u9009\u663E\u793A\u7684\u6392\u9664\u7B14\u8BB0\u6309\u914D\u7F6E\u7684\u65E5\u671F\u6765\u6E90\u8BA1\u5165\u70ED\u529B\u56FE\u3002\u9ED8\u8BA4\u4F7F\u7528\u6587\u4EF6\u7CFB\u7EDF\u65F6\u95F4\u3002\u5173\u95ED\u540E\u9690\u85CF\u6240\u6709\u6392\u9664\u8DEF\u5F84\u3002"]
     ]) {
       new import_obsidian3.Setting(card).setName(name).setDesc(description).addToggle((toggle) => toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
         this.plugin.settings[key] = value;
@@ -1777,10 +1826,39 @@ var InkTraceSettingTab = class extends import_obsidian3.PluginSettingTab {
           }
           await this.plugin.saveSettings();
         });
+        if (!heatmapOnly) {
+          const source = settings.heatmapDateSources.find((entry) => normalizeExcludedPath(entry.path) === normalized);
+          const dateDetails = row.createEl("details", { cls: "inktrace-exclusion-date-source" });
+          const summary = dateDetails.createEl("summary");
+          const updateSummary = (created2, modified2, configured) => {
+            summary.textContent = configured ? `\u65E5\u671F\u6765\u6E90\uFF1A${created2 || "\u7CFB\u7EDF\u521B\u5EFA\u65F6\u95F4"} / ${modified2 || "\u7CFB\u7EDF\u4FEE\u6539\u65F6\u95F4"}` : "\u65E5\u671F\u6765\u6E90\u8BBE\u7F6E";
+          };
+          let created = source?.created ?? "";
+          let modified = source?.modified ?? "";
+          updateSummary(created, modified, Boolean(source));
+          dateDetails.createDiv({ cls: "setting-item-description", text: "\u8F93\u5165 YAML \u5C5E\u6027\u540D\uFF0C\u7559\u7A7A\u6216\u65E0\u6CD5\u89E3\u6790\u65F6\u4F7F\u7528\u6587\u4EF6\u7CFB\u7EDF\u65F6\u95F4\u3002\u5B50\u8DEF\u5F84\u7684\u914D\u7F6E\u4F18\u5148\u3002" });
+          new import_obsidian3.Setting(dateDetails).setName("\u521B\u5EFA\u65E5\u671F\u5C5E\u6027").addText((text) => text.setPlaceholder("readingDate").setValue(created).onChange((value) => {
+            created = value.trim();
+          }));
+          new import_obsidian3.Setting(dateDetails).setName("\u4FEE\u6539\u65E5\u671F\u5C5E\u6027").addText((text) => text.setPlaceholder("lastReadDate").setValue(modified).onChange((value) => {
+            modified = value.trim();
+          }));
+          new import_obsidian3.Setting(dateDetails).addButton((button) => button.setButtonText("\u5E94\u7528").onClick(async () => {
+            settings.heatmapDateSources = settings.heatmapDateSources.filter((entry) => normalizeExcludedPath(entry.path) !== normalized);
+            const applied = { path, created, modified };
+            settings.heatmapDateSources.push(applied);
+            updateSummary(created, modified, true);
+            this.plugin.refreshHeatmap();
+            await this.plugin.saveSettings();
+            this.plugin.notifyHeatmapDateFallbacks(applied);
+          }));
+        }
       }
     };
     const save = async (value) => {
       settings[key] = value;
+      const exclusions = new Set([...excludedPathList(settings.excludedFiles), ...excludedPathList(settings.excludedFolders)].map(normalizeExcludedPath));
+      settings.heatmapDateSources = settings.heatmapDateSources.filter((entry) => exclusions.has(normalizeExcludedPath(entry.path)));
       this.plugin.applyExclusions();
       renderRows();
       await this.plugin.saveSettings();
@@ -1912,6 +1990,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       this.settings.excludedFolders = String(this.settings.excludedFolders || "").split(/[,\r\n]+/).map((path) => path.trim()).filter(Boolean).join("\n");
     }
     this.settings.previousDateFormats = Array.isArray(this.settings.previousDateFormats) ? this.settings.previousDateFormats : [];
+    this.settings.heatmapDateSources = Array.isArray(this.settings.heatmapDateSources) ? this.settings.heatmapDateSources.filter((entry) => entry && typeof entry.path === "string" && typeof entry.created === "string" && typeof entry.modified === "string") : [];
     if (!isValidDateFormat(this.settings.dateFormat, this.settings.dateWeekdayLanguage)) this.settings.dateFormat = DEFAULT_DATE_FORMAT;
     this.settings.extraProperties = (Array.isArray(this.settings.extraProperties) ? this.settings.extraProperties : DEFAULT_EXTRA_PROPERTIES).map((property) => ({ ...property }));
     this.settings.propertyOrder = this.getPropertyOrder();
@@ -2018,7 +2097,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     this.registerEvent(this.app.metadataCache.on("changed", (file, _data, cache) => {
       let overviewChanged = false;
       if (isMarkdownFile(file)) {
-        const tracksHeatmap = this.heatmapMetadataActivity && !this.isExcluded(file.path) && !this.isHeatmapPathExcluded(file.path);
+        const tracksHeatmap = this.heatmapMetadataActivity && this.includesInHeatmap(file.path);
         const tracksSummary = this.summaryFileTags.has(file) && this.includesInVaultSummary(file.path);
         if (tracksHeatmap || tracksSummary) {
           const previousSummaryDate = this.noteDates.get(file)?.created;
@@ -2054,19 +2133,26 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       this.scheduleViewRefresh();
     };
     this.registerEvent(this.app.vault.on("create", onVaultCollectionChange));
-    this.registerEvent(this.app.vault.on("delete", onVaultCollectionChange));
-    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-      for (const session of this.data.sessions) {
-        if (session.filePath === oldPath) session.filePath = file.path;
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      if (isMarkdownFile(file) || file instanceof import_obsidian3.TFolder) {
+        const deleted = (path) => path === file.path || file instanceof import_obsidian3.TFolder && path.startsWith(`${file.path}/`);
+        if (this.removeSessions(deleted)) this.scheduleSave();
+        this.heatmapMetadataActivity = null;
       }
-      const openSession = this.openSessions.get(oldPath);
-      if (openSession) {
-        this.openSessions.delete(oldPath);
-        openSession.filePath = file.path;
-        this.openSessions.set(file.path, openSession);
-        window.clearTimeout(this.timers.get(oldPath));
-        this.timers.delete(oldPath);
-        this.scheduleFinalize(file.path);
+      onVaultCollectionChange(file);
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      const renamedPath = (path) => path === oldPath || file instanceof import_obsidian3.TFolder && path.startsWith(`${oldPath}/`) ? `${file.path}${path.slice(oldPath.length)}` : path;
+      for (const session of this.data.sessions) session.filePath = renamedPath(session.filePath);
+      for (const [path, openSession] of [...this.openSessions]) {
+        const nextPath = renamedPath(path);
+        if (nextPath === path) continue;
+        this.openSessions.delete(path);
+        openSession.filePath = nextPath;
+        this.openSessions.set(nextPath, openSession);
+        window.clearTimeout(this.timers.get(path));
+        this.timers.delete(path);
+        this.scheduleFinalize(nextPath);
       }
       this.scheduleSave();
       this.applyExclusions();
@@ -2576,6 +2662,20 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     }
     this.refreshViews();
   }
+  removeSessions(matches) {
+    const previousCount = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter((session) => !matches(session.filePath));
+    for (const path of this.openSessions.keys()) {
+      if (!matches(path)) continue;
+      this.openSessions.delete(path);
+      window.clearTimeout(this.timers.get(path));
+      this.timers.delete(path);
+    }
+    for (const cache of [this.snapshotTimes, this.lastBodyByPath]) {
+      for (const path of cache.keys()) if (matches(path)) cache.delete(path);
+    }
+    return previousCount !== this.data.sessions.length;
+  }
   recordEdit(file) {
     const now = /* @__PURE__ */ new Date();
     const filePath = file.path;
@@ -2680,6 +2780,51 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       modified: parseStoredDate(file.stat.mtime, this.settings)?.format("YYYY-MM-DD") ?? null
     };
   }
+  getHeatmapDateSource(file) {
+    const path = normalizeExcludedPath(file.path);
+    const folders = excludedPathList(this.settings.excludedFolders).map(normalizeExcludedPath);
+    return this.settings.heatmapDateSources.filter((entry) => {
+      const rule = normalizeExcludedPath(entry.path);
+      return rule === path || folders.includes(rule) && path.startsWith(`${rule}/`);
+    }).sort((a, b) => normalizeExcludedPath(b.path).length - normalizeExcludedPath(a.path).length)[0];
+  }
+  getHeatmapDates(file, onFallback) {
+    if (!this.isExcluded(file.path)) return this.getNoteDates(file);
+    const dates = this.getFileSystemDates(file);
+    const source = this.getHeatmapDateSource(file);
+    if (!source) return dates;
+    const properties = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    for (const kind of ["created", "modified"]) {
+      const field = source[kind];
+      if (!field) continue;
+      const value = properties?.[field];
+      const date = typeof value === "string" || value instanceof Date ? parseStoredDate(value, this.settings) : null;
+      if (date) dates[kind] = date.format("YYYY-MM-DD");
+      else onFallback?.(field, value, dates[kind]);
+    }
+    return dates;
+  }
+  notifyHeatmapDateFallbacks(source) {
+    const failures = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!this.isExcluded(file.path) || this.getHeatmapDateSource(file) !== source) continue;
+      this.getHeatmapDates(file, (field, value, fallback) => failures.push({ path: file.path, field, value, fallback }));
+    }
+    if (!failures.length) {
+      new import_obsidian3.Notice(`\u5DF2\u5E94\u7528\u300C${source.path}\u300D\u7684\u65E5\u671F\u6765\u6E90\u3002`);
+      return;
+    }
+    const message = document.createDocumentFragment();
+    message.createEl("strong", { text: `\u5DF2\u5E94\u7528\u65E5\u671F\u6765\u6E90\uFF0C${failures.length} \u9879\u65E5\u671F\u56DE\u9000\u4E3A\u6587\u4EF6\u7CFB\u7EDF\u65F6\u95F4` });
+    const list = message.createDiv({ cls: "inktrace-date-fallback-list" });
+    for (const { path, field, value, fallback } of failures) {
+      const detail = list.createDiv({ cls: "inktrace-date-fallback-item" });
+      detail.createEl("strong", { text: path });
+      const raw = value == null || value === "" ? "\u7F3A\u5931\u6216\u4E3A\u7A7A" : String(value);
+      detail.createDiv({ text: `${field}\uFF1A${raw} \u2192 ${fallback ?? "\u65E0\u6709\u6548\u7CFB\u7EDF\u65E5\u671F"}` });
+    }
+    new import_obsidian3.Notice(message, 15e3);
+  }
   getNoteDates(file, frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter) {
     const properties = frontmatter || {};
     const createdValues = [properties["date created"], properties.writing_started_at, properties.date_created, file.stat.ctime];
@@ -2736,7 +2881,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       for (const file of this.app.vault.getMarkdownFiles()) {
         const excluded = this.isExcluded(file.path);
         if (this.isHeatmapPathExcluded(file.path) || excluded && !this.settings.includeExcludedInHeatmap) continue;
-        const dates = excluded ? this.getFileSystemDates(file) : this.getNoteDates(file);
+        const dates = this.getHeatmapDates(file);
         this.heatmapFileDates.set(file, dates);
         const { created, modified } = dates;
         for (const [date, type] of [[created, "created"], [modified, "edited"]]) {
@@ -2779,7 +2924,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
   updateHeatmapMetadataForFile(file) {
     if (!this.heatmapMetadataActivity || !this.includesInHeatmap(file.path)) return false;
     const previous = this.heatmapFileDates.get(file);
-    const current = this.isExcluded(file.path) ? this.getFileSystemDates(file) : this.getNoteDates(file);
+    const current = this.getHeatmapDates(file);
     if (previous?.created === current.created && previous.modified === current.modified) return false;
     const removePath = (date, type) => {
       if (!date) return;
@@ -2803,6 +2948,9 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
   }
   async refreshTimelineData() {
     const operation = this.frontmatterWriteQueue.then(async () => {
+      const existingPaths = new Set(this.app.vault.getMarkdownFiles().map((file) => file.path));
+      if (this.removeSessions((path) => !existingPaths.has(path)) || this.saveTimer !== null) await this.persistData();
+      this.heatmapMetadataActivity = null;
       if (this.settings.writeFrontmatter) {
         for (const file of this.app.vault.getMarkdownFiles()) {
           if (this.isExcluded(file.path)) continue;

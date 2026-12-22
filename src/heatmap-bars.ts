@@ -7,8 +7,9 @@ const MAX_HEIGHT = 64;
 const PADDING = 8;
 let patternSequence = 0;
 
-export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: string, hatched: boolean) {
+export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: string, hatched: boolean, compact = false) {
   const baseWidth = 2 * PADDING + weeks * WEEK_WIDTH + 7 * DAY_SKEW;
+  const compression = compact ? 0.7 : 1;
   let width = 0;
   let scale = 1;
   let heightScale = 1;
@@ -35,7 +36,7 @@ export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: str
   const labelLayer = svg.createSvg('g', { attr: { 'aria-hidden': 'true' } });
   const positionLabel = (week: number, text: SVGTextElement) => {
     text.setAttribute('x', String(PADDING + week * step));
-    text.setAttribute('y', String(topOffset + (week * WEEK_SLOPE + 7 * DAY_DEPTH) * scale + 15));
+    text.setAttribute('y', String(topOffset + (week * WEEK_SLOPE + 7 * DAY_DEPTH) * scale * compression + 15));
   };
   const layoutLabels = () => {
     let nextWeek = Infinity;
@@ -51,10 +52,10 @@ export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: str
     if (width === nextWidth) return;
     width = nextWidth;
     scale = Math.min(2, Math.sqrt(width / baseWidth));
-    heightScale = 1 + (scale - 1) * 0.75;
+    heightScale = (1 + (scale - 1) * 0.75) * compression;
     step = (width - 2 * PADDING - 7 * DAY_SKEW * scale) / weeks;
     topOffset = MAX_HEIGHT * heightScale + 6;
-    const height = Math.ceil(topOffset + (weeks * WEEK_SLOPE + 7 * DAY_DEPTH) * scale + 25);
+    const height = Math.ceil(topOffset + (weeks * WEEK_SLOPE + 7 * DAY_DEPTH) * scale * compression + 25);
     svg.setAttribute('width', String(width));
     svg.setAttribute('height', String(height));
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -90,7 +91,7 @@ export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: str
       let ratio = 0;
       let footprint = '';
       const project = (u: number, v: number, z = 0) =>
-        `${(PADDING + (7 - weekday - v) * DAY_SKEW * scale + (week + u) * step).toFixed(2)},${(topOffset + ((week + u) * WEEK_SLOPE + (weekday + v) * DAY_DEPTH) * scale - z).toFixed(2)}`;
+        `${(PADDING + (7 - weekday - v) * DAY_SKEW * scale + (week + u) * step).toFixed(2)},${(topOffset + ((week + u) * WEEK_SLOPE + (weekday + v) * DAY_DEPTH) * scale * compression - z).toFixed(2)}`;
       const drawColumn = () => {
         const height = ratio > 0 ? Math.max(2, Math.round(ratio * MAX_HEIGHT * heightScale)) : 0;
         cell.classList.toggle('is-empty', height === 0);
