@@ -52,7 +52,28 @@ function parsePropertyDate(value, format, locale) {
   const hasOffset = /Z/.test(format.replace(/\[[^\]]*\]/g, ""));
   return hasOffset ? import_obsidian.moment.parseZone(value, format, locale, true).utcOffset(480) : import_obsidian.moment.utc(value, format, locale, true).utcOffset(480, true);
 }
-function parseStoredDate(value, settings, previousFormat) {
+function parseWithDecorativeWeekday(value, format, locale) {
+  const localeData = import_obsidian.moment.localeData(locale);
+  const names = {
+    dd: localeData.weekdaysMin(),
+    ddd: localeData.weekdaysShort(),
+    dddd: localeData.weekdays()
+  };
+  const lowerValue = value.toLowerCase();
+  for (let day = 0; day < 7; day++) {
+    const literalFormat = format.replace(/\[[^\]]*\]|\\.|d{2,4}/g, (token) => {
+      const name = names[token]?.[day];
+      if (!name) return token;
+      const index = lowerValue.indexOf(name.toLowerCase());
+      return index < 0 ? token : `[${value.slice(index, index + name.length)}]`;
+    });
+    if (literalFormat === format) continue;
+    const date = parsePropertyDate(value, literalFormat, locale);
+    if (date.isValid()) return date;
+  }
+  return null;
+}
+function parseStoredDate(value, settings, { previousFormat, allowWeekdayMismatch } = {}) {
   if (value == null || value === "") return null;
   if (value instanceof Date || typeof value === "number") {
     const date = (0, import_obsidian.moment)(value).utcOffset(480);
@@ -73,17 +94,25 @@ function parseStoredDate(value, settings, previousFormat) {
     "YYYY-MM-DD",
     ...settings.previousDateFormats
   ].filter((format) => Boolean(format)))];
+  const locales = /* @__PURE__ */ new Set([settings.dateWeekdayLanguage, "en", "zh-cn"]);
   for (const format of formats) {
-    for (const locale of [settings.dateWeekdayLanguage, "en", "zh-cn"]) {
+    for (const locale of locales) {
       const date = parsePropertyDate(value, format, locale);
       if (date.isValid()) return date;
+      if (!allowWeekdayMismatch) continue;
+      const flags = date.parsingFlags();
+      const [year, month, day] = flags.parsedDateParts;
+      if (flags.weekdayMismatch && year != null && month != null && day != null) {
+        const calendarDate = parseWithDecorativeWeekday(value, format, locale);
+        if (calendarDate) return calendarDate;
+      }
     }
   }
   const iso = import_obsidian.moment.utc(value, import_obsidian.moment.ISO_8601, true);
   return iso.isValid() ? iso.utcOffset(480, true) : null;
 }
 function normalizePropertyDate(value, settings, previousFormat) {
-  const date = parseStoredDate(value, settings, previousFormat);
+  const date = parseStoredDate(value, settings, { previousFormat, allowWeekdayMismatch: true });
   return date ? formatPropertyDate(date, settings) : value;
 }
 function isValidDateFormat(format, locale) {
@@ -642,6 +671,7 @@ var InkTraceTimeline = class {
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
+    this.heatmapPanel?.calendar.hideDetailTooltip();
     this.heatmapPanel = null;
     this.plugin.timelineViews.delete(this);
     delete this.host.dataset.inktraceTheme;
@@ -651,6 +681,7 @@ var InkTraceTimeline = class {
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
+    this.heatmapPanel?.calendar.hideDetailTooltip();
     if (this.notePath && this.plugin.isExcluded(this.notePath)) this.notePath = null;
     const days = this.plugin.settings.timelineDays;
     const previousScroll = this.host.scrollTop;
@@ -684,7 +715,7 @@ var InkTraceTimeline = class {
     const refreshButton = actions.createEl("button", { text: "\u5237\u65B0" });
     refreshButton.addEventListener("click", () => {
       this.plugin.snapshotTimes.clear();
-      this.plugin.refreshViews();
+      void this.plugin.refreshTimelineData();
     });
     const exportButton = actions.createEl("button", { text: "\u5BFC\u51FA JSON" });
     exportButton.addEventListener("click", () => this.plugin.exportData());
@@ -932,31 +963,96 @@ var InkTraceTimeline = class {
     for (let level = 0; level <= 4; level++) legend.createSpan({ cls: "inktrace-heatmap-swatch", attr: { "data-level": String(level) } });
     legend.createSpan({ text: "\u591A" });
     const detail = section.createDiv({ cls: "inktrace-heatmap-detail", attr: { "aria-live": "polite" } });
+    let detailTooltip = null;
+    let detailTooltipTimer = 0;
+    const hideDetailTooltip = () => {
+      window.clearTimeout(detailTooltipTimer);
+      detailTooltip?.remove();
+      detailTooltip = null;
+    };
+    const showDetailTooltip = (target) => {
+      const paths = target.dataset.notePaths || target.dataset.notePath;
+      if (!paths) return;
+      const heading = target.dataset.metricSummary ?? (target instanceof HTMLButtonElement ? "\u5728\u65B0\u6807\u7B7E\u9875\u6253\u5F00" : "\u7B14\u8BB0\u8DEF\u5F84");
+      window.clearTimeout(detailTooltipTimer);
+      detailTooltipTimer = window.setTimeout(() => {
+        hideDetailTooltip();
+        if (!target.isConnected) return;
+        const tooltip = detailTooltip = document.body.createDiv({
+          cls: "inktrace-heatmap-tooltip",
+          attr: { role: "tooltip" }
+        });
+        tooltip.createEl("strong", { text: heading, cls: "inktrace-heatmap-tooltip-heading" });
+        tooltip.createEl("div", { text: paths, cls: "inktrace-heatmap-tooltip-paths" });
+        const bounds = target.getBoundingClientRect();
+        tooltip.style.left = `${Math.max(8, Math.min(window.innerWidth - tooltip.offsetWidth - 8, bounds.left))}px`;
+        tooltip.style.top = `${Math.max(8, Math.min(window.innerHeight - tooltip.offsetHeight - 8, bounds.bottom + 6))}px`;
+      }, 500);
+    };
+    detail.addEventListener("pointerover", (event) => {
+      const target = event.target?.closest("[data-note-paths], [data-note-path]");
+      if (target && !target.contains(event.relatedTarget)) showDetailTooltip(target);
+    });
+    detail.addEventListener("pointerout", (event) => {
+      const target = event.target?.closest("[data-note-paths], [data-note-path]");
+      if (target && !target.contains(event.relatedTarget)) hideDetailTooltip();
+    });
+    detail.addEventListener("focusin", (event) => {
+      const target = event.target?.closest("[data-note-paths], [data-note-path]");
+      if (target) showDetailTooltip(target);
+    });
+    detail.addEventListener("focusout", () => hideDetailTooltip());
+    const metricNotes = (date, day, name) => {
+      if (name === "created") return [...day.created];
+      if (name === "edited") return [...day.edited];
+      if (name === "active") return [.../* @__PURE__ */ new Set([...day.created, ...day.edited])];
+      const start2 = Date.parse(`${date}T00:00:00+08:00`);
+      const end2 = start2 + DAY_MS;
+      return [...new Set(this.plugin.data.sessions.filter((session) => !this.plugin.isExcluded(session.filePath) && !this.plugin.isHeatmapPathExcluded(session.filePath)).filter((session) => Date.parse(session.start) < end2 && Date.parse(session.lastActivityAt || session.start) >= start2).map((session) => session.filePath))];
+    };
     const showDay = (date) => {
       if (!date) return;
+      hideDetailTooltip();
       const day = dayAt(date);
-      const notes = [.../* @__PURE__ */ new Set([...day.created, ...day.edited])];
+      const notes = metricNotes(date, day, metric.name);
       detail.empty();
       detail.createEl("strong", { cls: "inktrace-heatmap-day", text: date });
       const metrics = detail.createDiv({ cls: "inktrace-heatmap-day-metrics" });
-      for (const [label2, value] of [["\u6D3B\u8DC3", `${notes.length} \u7BC7`], ["\u65B0\u589E", `${day.created.size} \u7BC7`], ["\u7F16\u8F91", `${day.edited.size} \u7BC7`], ["\u533A\u6BB5", String(day.sessions)], ["\u5199\u4F5C", formatDuration(day.seconds)]]) {
-        const item = metrics.createSpan({ cls: label2 === "\u5199\u4F5C" ? "inktrace-heatmap-duration" : "" });
+      const activeCount = (/* @__PURE__ */ new Set([...day.created, ...day.edited])).size;
+      const allMetrics = [
+        { name: "active", label: "\u6D3B\u8DC3", value: `${activeCount} \u7BC7` },
+        { name: "created", label: "\u65B0\u589E", value: `${day.created.size} \u7BC7` },
+        { name: "edited", label: "\u7F16\u8F91", value: `${day.edited.size} \u7BC7` },
+        { name: "sessions", label: "\u533A\u6BB5", value: String(day.sessions) },
+        { name: "time", label: "\u5199\u4F5C", value: formatDuration(day.seconds) }
+      ];
+      const visibleMetrics = metric.name === "active" ? allMetrics : allMetrics.filter((entry) => entry.name === metric.name);
+      for (const { name, label: label2, value } of visibleMetrics) {
+        const item = metrics.createSpan({ cls: label2 === "\u5199\u4F5C" ? "inktrace-heatmap-duration" : "inktrace-heatmap-metric" });
         item.createSpan({ text: label2 });
         item.createEl("strong", { text: value });
+        const paths = metricNotes(date, day, name);
+        if (!paths.length) continue;
+        item.tabIndex = 0;
+        item.dataset.metricSummary = `${label2} ${value}`;
+        item.dataset.notePaths = paths.join("\n");
       }
       if (!notes.length) return;
-      const list = detail.createDiv({ cls: "inktrace-heatmap-note-list", attr: { role: "group", "aria-label": "\u5F53\u5929\u6D3B\u8DC3\u7B14\u8BB0" } });
+      const list = detail.createDiv({ cls: "inktrace-heatmap-note-list" });
       list.createSpan({ text: "\u7B14\u8BB0" });
       for (const path of notes) {
         if (!isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(path))) {
-          list.createSpan({ text: noteName(path), attr: { title: path } });
+          const note = list.createSpan({ text: noteName(path) });
+          note.dataset.notePath = path;
           continue;
         }
         const button = list.createEl("button", {
           cls: "inktrace-heatmap-note",
           text: noteName(path),
-          attr: { type: "button", title: path, "aria-label": `\u5728\u65B0\u6807\u7B7E\u9875\u6253\u5F00 ${path}` }
+          attr: { type: "button" }
         });
+        button.createSpan({ cls: "inktrace-visually-hidden", text: `\uFF0C\u5728\u65B0\u6807\u7B7E\u9875\u6253\u5F00 ${path}` });
+        button.dataset.notePath = path;
         button.addEventListener("click", () => this.openFile(path, true));
       }
     };
@@ -1034,7 +1130,7 @@ var InkTraceTimeline = class {
       }
     });
     updateActivity(activity);
-    const layout = { scroll, updateActivity, resize: this.plugin.settings.heatmapFitWidth ? bars?.resize : void 0 };
+    const layout = { scroll, updateActivity, hideDetailTooltip, resize: this.plugin.settings.heatmapFitWidth ? bars?.resize : void 0 };
     this.restoreHeatmapScroll(layout, scrollPosition);
     return layout;
   }
@@ -1833,7 +1929,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     this.suppressedPaths = /* @__PURE__ */ new Set();
     this.lastBodyByPath = /* @__PURE__ */ new Map();
     this.noteDates = /* @__PURE__ */ new WeakMap();
-    this.excludedHeatmapDates = /* @__PURE__ */ new WeakMap();
+    this.heatmapFileDates = /* @__PURE__ */ new WeakMap();
     this.summaryFileTags = /* @__PURE__ */ new WeakMap();
     this.heatmapMetadataActivity = null;
     this.completedBeforeCache = /* @__PURE__ */ new WeakSet();
@@ -1925,18 +2021,16 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
         const tracksHeatmap = this.heatmapMetadataActivity && !this.isExcluded(file.path) && !this.isHeatmapPathExcluded(file.path);
         const tracksSummary = this.summaryFileTags.has(file) && this.includesInVaultSummary(file.path);
         if (tracksHeatmap || tracksSummary) {
-          const oldDates = this.noteDates.get(file);
+          const previousSummaryDate = this.noteDates.get(file)?.created;
           const newDates = this.getNoteDates(file, cache?.frontmatter);
-          const createdChanged = oldDates?.created !== newDates.created;
-          const heatmapChanged = tracksHeatmap && (createdChanged || oldDates?.modified !== newDates.modified);
-          if (heatmapChanged) this.heatmapMetadataActivity = null;
-          overviewChanged = heatmapChanged || tracksSummary && (createdChanged || this.summaryFileTags.get(file) !== this.getSummaryTags(cache).join("\n"));
+          const heatmapChanged = Boolean(tracksHeatmap && this.updateHeatmapMetadataForFile(file));
+          overviewChanged = heatmapChanged || tracksSummary && (previousSummaryDate !== newDates.created || this.summaryFileTags.get(file) !== this.getSummaryTags(cache).join("\n"));
         }
       }
       const completed = isNoteCompleted(cache?.frontmatter);
       if (this.completedBeforeCache.has(file)) {
         if (!completed) {
-          if (overviewChanged) this.refreshOverviewViews();
+          if (overviewChanged) this.scheduleViewRefresh();
           return;
         }
         this.completedBeforeCache.delete(file);
@@ -1944,23 +2038,20 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       if (this.lastCompletionState.has(file) && this.lastCompletionState.get(file) !== completed) {
         this.lastCompletionState.set(file, completed);
         if (!this.isExcluded(file.path)) {
-          this.refreshViews();
+          this.scheduleViewRefresh();
           return;
         }
       }
-      if (overviewChanged) this.refreshOverviewViews();
+      if (overviewChanged) this.scheduleViewRefresh();
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!this.heatmapMetadataActivity || !this.settings.includeExcludedInHeatmap || !isMarkdownFile(file) || !this.isExcluded(file.path) || this.isHeatmapPathExcluded(file.path)) return;
-      const previous = this.excludedHeatmapDates.get(file);
-      const current = this.getFileSystemDates(file);
-      if (previous?.created === current.created && previous?.modified === current.modified) return;
-      this.refreshHeatmap();
+      if (this.updateHeatmapMetadataForFile(file)) this.scheduleViewRefresh();
     }));
     const onVaultCollectionChange = (file) => {
       if (!isMarkdownFile(file) && !(file instanceof import_obsidian3.TFolder)) return;
       if (this.includesInHeatmap(file.path)) this.heatmapMetadataActivity = null;
-      this.refreshOverviewViews();
+      this.scheduleViewRefresh();
     };
     this.registerEvent(this.app.vault.on("create", onVaultCollectionChange));
     this.registerEvent(this.app.vault.on("delete", onVaultCollectionChange));
@@ -2598,7 +2689,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     if (cached?.signature === signature) return cached;
     const firstValidDate = (values) => {
       for (const value of values) {
-        const date = parseStoredDate(value, this.settings);
+        const date = parseStoredDate(value, this.settings, { allowWeekdayMismatch: true });
         if (date) return date.format("YYYY-MM-DD");
       }
       return null;
@@ -2641,11 +2732,12 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     const createDay = () => ({ created: /* @__PURE__ */ new Set(), edited: /* @__PURE__ */ new Set(), seconds: 0, sessions: 0 });
     if (!this.heatmapMetadataActivity) {
       this.heatmapMetadataActivity = /* @__PURE__ */ new Map();
+      this.heatmapFileDates = /* @__PURE__ */ new WeakMap();
       for (const file of this.app.vault.getMarkdownFiles()) {
         const excluded = this.isExcluded(file.path);
         if (this.isHeatmapPathExcluded(file.path) || excluded && !this.settings.includeExcludedInHeatmap) continue;
         const dates = excluded ? this.getFileSystemDates(file) : this.getNoteDates(file);
-        if (excluded) this.excludedHeatmapDates.set(file, dates);
+        this.heatmapFileDates.set(file, dates);
         const { created, modified } = dates;
         for (const [date, type] of [[created, "created"], [modified, "edited"]]) {
           if (!date) continue;
@@ -2683,6 +2775,50 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
       }
     }
     return activity;
+  }
+  updateHeatmapMetadataForFile(file) {
+    if (!this.heatmapMetadataActivity || !this.includesInHeatmap(file.path)) return false;
+    const previous = this.heatmapFileDates.get(file);
+    const current = this.isExcluded(file.path) ? this.getFileSystemDates(file) : this.getNoteDates(file);
+    if (previous?.created === current.created && previous.modified === current.modified) return false;
+    const removePath = (date, type) => {
+      if (!date) return;
+      const day = this.heatmapMetadataActivity?.get(date);
+      if (!day) return;
+      day[type].delete(file.path);
+      if (!day.created.size && !day.edited.size && !day.sessions && !day.seconds) this.heatmapMetadataActivity?.delete(date);
+    };
+    const addPath = (date, type) => {
+      if (!date) return;
+      const day = this.heatmapMetadataActivity?.get(date) ?? { created: /* @__PURE__ */ new Set(), edited: /* @__PURE__ */ new Set(), seconds: 0, sessions: 0 };
+      day[type].add(file.path);
+      this.heatmapMetadataActivity?.set(date, day);
+    };
+    removePath(previous?.created ?? null, "created");
+    removePath(previous?.modified ?? null, "edited");
+    addPath(current.created, "created");
+    addPath(current.modified, "edited");
+    this.heatmapFileDates.set(file, current);
+    return true;
+  }
+  async refreshTimelineData() {
+    const operation = this.frontmatterWriteQueue.then(async () => {
+      if (this.settings.writeFrontmatter) {
+        for (const file of this.app.vault.getMarkdownFiles()) {
+          if (this.isExcluded(file.path)) continue;
+          const properties = this.app.metadataCache.getFileCache(file)?.frontmatter;
+          if (!properties || !this.needsDateNormalization(properties)) continue;
+          try {
+            await this.normalizeNoteDates(file);
+          } catch (error) {
+            console.error("InkTrace date refresh failed", file.path, error);
+          }
+        }
+      }
+    });
+    this.frontmatterWriteQueue = operation.catch((error) => console.error("InkTrace refresh failed", error));
+    await operation;
+    this.refreshViews();
   }
   getStats(days) {
     const sessions = this.getVisibleSessions(days);

@@ -642,6 +642,28 @@
 .inktrace-heatmap-day-metrics > span { display: inline-flex; gap: 5px; align-items: baseline; }
 .inktrace-heatmap-day-metrics strong { font-weight: 600; }
 .inktrace-heatmap-day-metrics > span { white-space: nowrap; }
+.inktrace-heatmap-day-metrics > .inktrace-heatmap-metric[data-note-paths] { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+.inktrace-heatmap-day-metrics > .inktrace-heatmap-metric[data-note-paths]:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 3px; border-radius: 2px; }
+
+.inktrace-heatmap-tooltip {
+  position: fixed;
+  z-index: 10000;
+  max-width: min(440px, calc(100vw - 16px));
+  max-height: min(320px, calc(100vh - 16px));
+  overflow: auto;
+  padding: 9px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: #fff;
+  color: #202124;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  font-size: var(--font-ui-small);
+  pointer-events: none;
+}
+
+.inktrace-heatmap-tooltip-heading { display: block; margin-block-end: 4px; }
 
 .inktrace-heatmap-note-list {
   --inktrace-note-link: color-mix(in srgb, var(--inktrace-heat-4, var(--link-color)) 76%, var(--text-normal));
