@@ -789,7 +789,6 @@
 .inktrace-timeline-heading h3 { margin: 0; font-size: 16px; font-weight: 650; }
 .inktrace-timeline-heading .inktrace-toolbar { margin: 0; font-size: var(--font-ui-small); }
 .inktrace-gantt-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
-.inktrace-gantt-date-range { display: none; }
 .inktrace-gantt-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .inktrace-gantt-controls button { height: 26px; padding: 0 8px; font-size: var(--font-ui-smaller); }
 .inktrace-zoom-label { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
@@ -1062,9 +1061,11 @@
 
 .inktrace-gantt {
   --inktrace-gantt-midnight: var(--interactive-accent);
+  --inktrace-gantt-label-overflow: 0px;
   min-width: 120px;
   box-sizing: content-box;
   margin-inline: 52px;
+  padding-right: var(--inktrace-gantt-label-overflow);
 }
 
 .inktrace-gantt-axis,
@@ -1099,6 +1100,21 @@
     color-mix(in srgb, var(--background-modifier-border) 32%, var(--background-primary)) calc(var(--inktrace-gantt-lane-height) - 1px) var(--inktrace-gantt-lane-height),
     transparent var(--inktrace-gantt-lane-height) calc(var(--inktrace-gantt-lane-height) * 2 - 1px),
     color-mix(in srgb, var(--background-modifier-border) 32%, var(--background-primary)) calc(var(--inktrace-gantt-lane-height) * 2 - 1px) calc(var(--inktrace-gantt-lane-height) * 2));
+}
+
+.inktrace-gantt-axis::before,
+.inktrace-gantt-plot::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 100%;
+  width: var(--inktrace-gantt-label-overflow);
+  background: inherit;
+  pointer-events: none;
+}
+
+.inktrace-gantt-plot::before {
+  inset-block: -1px;
+  border-block: inherit;
 }
 
 .inktrace-gantt-gridline {
@@ -1561,7 +1577,6 @@
   .inktrace-stat-card:nth-child(-n+2) { border-bottom: 1px solid var(--background-modifier-border); }
   .inktrace-stat-card { padding: 10px; }
   .inktrace-gantt { margin-inline: 24px; }
-  .inktrace-gantt-date-range { display: inline; }
   .inktrace-gantt-legend { align-items: flex-start; gap: 4px; }
   .inktrace-gantt-legend-list { flex-basis: 100%; gap: 3px 5px; }
   .inktrace-gantt-legend-hint { flex-basis: 100%; }

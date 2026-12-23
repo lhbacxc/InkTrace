@@ -5,7 +5,7 @@ import type {
   NoteDates, SnapshotTime, WritingSession
 } from './types';
 import {
-  DEFAULT_DATE_FORMAT, beijingDateTime, formatDateTime, formatPropertyDate, isValidDateFormat,
+  DEFAULT_DATE_FORMAT, formatDateTime, formatPropertyDate, isValidDateFormat,
   normalizePropertyDate, parseStoredDate
 } from './dates';
 import { createHeatmapBars } from './heatmap-bars';
@@ -37,6 +37,8 @@ const INITIALIZATION_RULES = new Map<string, readonly [string, string]>([
 ] as const);
 const DAY_MS = 86400000;
 const BEIJING_OFFSET_MS = 8 * 3600000;
+const TIMELINE_TODAY = 0;
+const TIMELINE_RANGES = [TIMELINE_TODAY, 1, 3, 7, 30, 90, 365];
 let ganttLabelSequence = 0;
 const TIMELINE_THEMES = {
   system: '跟随 Obsidian',
@@ -93,6 +95,7 @@ type InkTraceSettings = typeof DEFAULT_SETTINGS & { ganttZoom?: Record<number, {
 type StoredData = { version?: number; settings?: Partial<InkTraceSettings>; sessions?: WritingSession[] };
 type ScrollPosition = number | 'end';
 type GanttViewport = { scale: number; center: number; top: number; automatic: boolean };
+type TimelineSession = { session: WritingSession; start: number; end: number; activeSeconds: number };
 const TIMELINE_PANELS = ['.inktrace-heatmap', '.inktrace-vault-summary', '.inktrace-live-panel', '.inktrace-pending-panel', '.inktrace-timeline-panel'];
 type OpenNote = (path: string, newTab?: boolean) => Promise<void>;
 type SnapshotMarkers = Map<string, { session: WritingSession; button: HTMLElement }[]>;
@@ -106,6 +109,10 @@ type HeatmapCalendar = {
 type HeatmapCell = HTMLButtonElement | SVGGElement;
 type BulkInitializationReport = { initialized: number; skipped: number; movedTags: number; failed: { path: string; error: string }[]; remaining: number };
 type PropertyWriteOptions = { updateSummary?: boolean; markComplete?: boolean; moveTags?: boolean; mapping?: PropertyMapping };
+
+function beijingDayStart(time: number) {
+  return Math.floor((time + BEIJING_OFFSET_MS) / DAY_MS) * DAY_MS - BEIJING_OFFSET_MS;
+}
 
 function stripFrontmatter(content: string) {
   return String(content || '').replace(/\r\n/g, '\n')
@@ -122,7 +129,7 @@ function formatDuration(seconds: number) {
     (remainder || !totalSeconds) && `${remainder} 秒`].filter(Boolean).join(' ');
 }
 
-function formatSessionDuration(session: WritingSession) {
+function formatSessionDuration(session: Pick<WritingSession, 'activeSeconds' | 'editCount'>) {
   if (session.activeSeconds === 0 && session.editCount === 1) return '瞬时编辑';
   if (session.activeSeconds < 1) return '< 1 秒';
   return formatDuration(session.activeSeconds);
@@ -411,7 +418,8 @@ class InkTraceTimeline {
   declare heatmapSelectedDay?: string;
   declare notePath?: string | null;
   declare renderedNotePath?: string | null;
-  declare renderedDays?: number;
+  declare renderedTimelineRange?: number;
+  declare timelineDayStart?: number;
   declare renderedHeatmapScrollKey?: string;
   declare revision?: number;
   declare liveRows: { session: WritingSession; state: HTMLSpanElement; fill: HTMLSpanElement }[];
@@ -442,7 +450,7 @@ class InkTraceTimeline {
     }
     const ganttViewports = new Map(this.ganttViewports);
     const gantt = this.readGanttViewport?.();
-    if (gantt && this.renderedDays !== undefined) ganttViewports.set(this.renderedDays, gantt);
+    if (gantt && this.renderedTimelineRange !== undefined) ganttViewports.set(this.renderedTimelineRange, gantt);
     const top = this.host.getBoundingClientRect().top;
     const panel = TIMELINE_PANELS.find((selector) => (this.host.querySelector(selector)?.getBoundingClientRect().bottom ?? 0) > top);
     const panelTop = panel ? this.host.querySelector(panel)?.getBoundingClientRect().top : undefined;
@@ -487,7 +495,9 @@ class InkTraceTimeline {
 
   render(copyingView = false) {
     const ganttViewport = this.readGanttViewport?.();
-    if (!copyingView && ganttViewport && this.renderedDays !== undefined) this.ganttViewports.set(this.renderedDays, ganttViewport);
+    if (!copyingView && ganttViewport && this.renderedTimelineRange !== undefined) {
+      this.ganttViewports.set(this.renderedTimelineRange, ganttViewport);
+    }
     this.readGanttViewport = undefined;
     this.ganttCleanup?.();
     this.ganttCleanup = undefined;
@@ -496,7 +506,7 @@ class InkTraceTimeline {
     this.hideGanttHover();
     this.heatmapPanel?.calendar.hideDetailTooltip();
     if (this.notePath && (this.plugin.isExcluded(this.notePath) || !isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(this.notePath)))) this.notePath = null;
-    const days = this.plugin.settings.timelineDays;
+    const range = this.plugin.settings.timelineDays;
     const previousScroll = this.host.scrollTop;
     const samePage = this.renderedNotePath === this.notePath;
     if (!copyingView && !this.renderedNotePath && this.host.firstElementChild) {
@@ -511,7 +521,7 @@ class InkTraceTimeline {
       };
       rememberScroll(heatmap, this.heatmapScrolls, this.renderedHeatmapScrollKey);
     }
-    this.renderedDays = days;
+    this.renderedTimelineRange = range;
     this.renderedNotePath = this.notePath;
     const revision = this.revision = (this.revision || 0) + 1;
     this.liveRows = [];
@@ -556,39 +566,41 @@ class InkTraceTimeline {
     const timelineHeader = timeline.createDiv({ cls: 'inktrace-timeline-heading' });
     timelineHeader.createEl('h3', { text: '写作时间线' });
     const toolbar = timelineHeader.createDiv({ cls: 'inktrace-toolbar' });
-    toolbar.createSpan({ text: '显示最近' });
+    toolbar.createSpan({ text: range === TIMELINE_TODAY ? '显示' : '显示最近' });
     const control = toolbar.createSpan({ cls: 'inktrace-range-control' });
-    const select = control.createEl('select', { attr: { 'aria-label': '显示最近的时间范围' } });
+    const select = control.createEl('select', { attr: { 'aria-label': '写作时间线范围' } });
     setIcon(control.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
-    [1, 7, 30, 90, 365].forEach((days) => {
-      const option = select.createEl('option', { text: `${days} 天`, value: String(days) });
-      option.selected = this.plugin.settings.timelineDays === days;
+    TIMELINE_RANGES.forEach((value) => {
+      const text = value === TIMELINE_TODAY ? '当天' : `${value} 天`;
+      select.createEl('option', { text, value: String(value) }).selected = range === value;
     });
     select.addEventListener('change', async () => {
-      const days = Number(select.value);
-      this.plugin.settings.timelineDays = days;
+      this.plugin.settings.timelineDays = Number(select.value);
       await this.plugin.saveSettings();
       this.plugin.refreshViews();
     });
 
-    const stats = this.plugin.getStats(this.plugin.settings.timelineDays);
+    const now = Date.now();
+    this.timelineDayStart = beijingDayStart(now);
+    const rangeStart = range === TIMELINE_TODAY ? this.timelineDayStart : now - range * DAY_MS;
+    const sessions = this.plugin.getVisibleSessions(rangeStart, now);
+    const stats = this.plugin.getStats(sessions);
     const statGrid = timeline.createDiv({ cls: 'inktrace-stat-grid' });
     this.addStat(statGrid, '累计写作', formatDuration(stats.totalSeconds));
     this.addStat(statGrid, '活跃笔记', `${stats.noteCount} 篇`);
     this.addStat(statGrid, '写作区段', `${stats.sessionCount} 段`);
     this.addStat(statGrid, '活跃日期', `${stats.activeDays} 天`);
 
-    const sessions = this.plugin.getVisibleSessions(this.plugin.settings.timelineDays);
     if (!sessions.length) {
       timeline.createDiv({
         cls: 'inktrace-empty',
-        text: '还没有写作记录。打开一篇 Markdown 笔记并进行编辑后，InkTrace 会在这里生成写作区段。'
+        text: '所选日期内没有写作记录。'
       });
       this.host.scrollTop = this.overviewScroll;
       return;
     }
 
-    this.renderGantt(timeline, sessions, revision);
+    this.renderGantt(timeline, sessions, revision, rangeStart, range);
     this.host.scrollTop = this.overviewScroll;
   }
 
@@ -615,8 +627,9 @@ class InkTraceTimeline {
 
   renderHeatmap(container: HTMLElement) {
     const activity = this.plugin.getHeatmapActivity();
-    const today = Date.parse(`${moment().utcOffset(480).format('YYYY-MM-DD')}T00:00:00Z`);
-    const currentYear = new Date(today).getUTCFullYear();
+    const today = beijingDayStart(Date.now()) + BEIJING_OFFSET_MS;
+    const todayDate = new Date(today);
+    const currentYear = todayDate.getUTCFullYear();
     const firstActivity = [...activity.keys()].reduce((first, date) => {
       const timestamp = Date.parse(`${date}T00:00:00Z`);
       return Number.isFinite(timestamp) ? Math.min(first, timestamp) : first;
@@ -632,7 +645,8 @@ class InkTraceTimeline {
     ];
     const period = this.plugin.heatmapPeriod || this.heatmapPeriod || 'recent';
     const recentPeriods: Partial<Record<string, number>> = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
-    this.heatmapPeriod = period === 'all' || recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
+    const currentMonth = period === 'month';
+    this.heatmapPeriod = currentMonth || period === 'all' || recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
     this.plugin.heatmapPeriod = this.heatmapPeriod;
     const metric = metrics.find((entry) => entry.name === (this.plugin.heatmapMetric || this.heatmapMetric)) || metrics[0];
     this.heatmapMetric = metric.name;
@@ -640,8 +654,9 @@ class InkTraceTimeline {
     this.heatmapSelectedDay = this.plugin.heatmapSelectedDay;
     const allTime = this.heatmapPeriod === 'all';
     const recentDays = recentPeriods[this.heatmapPeriod];
-    const start = allTime ? firstActivity : recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
-    const end = allTime || recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
+    const start = currentMonth ? Date.UTC(currentYear, todayDate.getUTCMonth(), 1)
+      : allTime ? firstActivity : recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
+    const end = currentMonth || allTime || recentDays ? today : Math.min(today, Date.UTC(Number(this.heatmapPeriod), 11, 31));
     const style = this.plugin.settings.heatmapStyle;
     const fitWidth = this.plugin.settings.heatmapFitWidth;
     const scrollKey = `${style}:${fitWidth}:${this.heatmapPeriod}`;
@@ -670,6 +685,7 @@ class InkTraceTimeline {
     const periodControl = controls.createSpan({ cls: 'inktrace-range-control' });
     const periodSelect = periodControl.createEl('select', { attr: { 'aria-label': '热力图日期范围' } });
     setIcon(periodControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    periodSelect.createEl('option', { value: 'month', text: '当月' });
     for (const [value, days] of Object.entries(recentPeriods)) periodSelect.createEl('option', { value, text: `最近 ${days} 天` });
     periodSelect.createEl('option', { value: 'all', text: '全部时间' });
     for (const year of years) periodSelect.createEl('option', { value: String(year), text: `${year} 年` });
@@ -999,15 +1015,15 @@ class InkTraceTimeline {
     return layout;
   }
 
-  renderGantt(container: HTMLElement, sessions: WritingSession[], revision: number) {
-    const rangeEnd = Date.now();
-    const days = this.plugin.settings.timelineDays;
+  renderGantt(container: HTMLElement, sessions: TimelineSession[], revision: number, rangeStart: number, range: number) {
+    const singleDate = range === TIMELINE_TODAY;
+    const days = singleDate ? 1 : range;
     const span = days * DAY_MS;
-    const rangeStart = rangeEnd - span;
+    const rangeEnd = rangeStart + span;
     const heading = container.createDiv({ cls: 'inktrace-gantt-meta' });
-    const timeLabel = heading.createSpan({ cls: 'inktrace-gantt-timezone' });
-    timeLabel.createSpan({ text: '北京时间' });
-    timeLabel.createSpan({ cls: 'inktrace-gantt-date-range', text: ` · ${formatDateTime(rangeStart).slice(5, 10)} 至 ${formatDateTime(rangeEnd).slice(5, 10)}` });
+    const firstDate = formatDateTime(rangeStart).slice(5, 10);
+    const lastDate = formatDateTime(rangeEnd).slice(5, 10);
+    heading.createSpan({ cls: 'inktrace-gantt-date-range', text: singleDate ? firstDate : `${firstDate} 至 ${lastDate}` });
     const legendLabel = heading.createSpan({
       cls: 'inktrace-visually-hidden',
       text: '笔记颜色图例',
@@ -1038,20 +1054,16 @@ class InkTraceTimeline {
     const laneHeight = 54;
     plot.style.setProperty('--inktrace-gantt-lane-height', `${laneHeight}px`);
     const hideHover = () => this.hideGanttHover();
-    const ordered = [...sessions].sort((a, b) => (Date.parse(a.start) || 0) - (Date.parse(b.start) || 0));
-    for (const session of ordered) {
-      const last = Date.parse(session.lastActivityAt || session.start);
-      const start = Math.max(rangeStart, Date.parse(session.start));
-      const end = Math.min(last, rangeEnd);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) continue;
-      const day = Math.floor((start + offset) / DAY_MS) * DAY_MS - offset;
+    const ordered = [...sessions].sort((a, b) => a.start - b.start);
+    for (const { session, start, end, activeSeconds } of ordered) {
+      const day = beijingDayStart(start);
       const firstMidnight = day + DAY_MS;
       const crossesMidnight = end > firstMidnight;
       const lastMidnight = Math.ceil((end + offset) / DAY_MS) * DAY_MS - offset;
       const endDayBoundary = Math.max(firstMidnight, lastMidnight);
       const left = (start - rangeStart) / span * 100;
       const width = (end - start) / span * 100;
-      const dayRight = Math.min(100, (endDayBoundary - rangeStart) / span * 100);
+      const dayRight = (endDayBoundary - rangeStart) / span * 100;
       const entry = plot.createDiv({ cls: 'inktrace-gantt-entry' });
       entry.toggleClass('is-cross-day', crossesMidnight);
       const name = noteName(session.filePath);
@@ -1083,9 +1095,9 @@ class InkTraceTimeline {
       const showHover = () => this.showGanttHover(entry, scroll, (tooltip) => {
         tooltip.createDiv({ cls: 'inktrace-gantt-hover-note', text: noteName(session.filePath) });
         for (const [label, value] of [
-          ['开始', formatDateTime(session.start)],
-          ['写作时长', formatSessionDuration(session)],
-          ['停止', formatDateTime(session.lastActivityAt || session.start)]
+          ['开始', formatDateTime(start)],
+          ['写作时长', formatSessionDuration({ activeSeconds, editCount: session.editCount })],
+          ['停止', formatDateTime(end)]
         ]) {
           const cell = tooltip.createDiv();
           cell.createSpan({ cls: 'inktrace-gantt-hover-label', text: label });
@@ -1127,11 +1139,11 @@ class InkTraceTimeline {
       }
     }
     this.renderGanttLegend(legend, plot, markers);
-    const viewport = this.ganttViewports.get(days);
-    const stored = viewport ?? this.plugin.settings.ganttZoom?.[days];
-    const defaultDays = ({ 1: 0.25, 7: 0.5, 30: 1, 90: 3, 365: 7 }[days] || 1);
-    const recentEnds = sessions.map((session) => Date.parse(session.lastActivityAt || session.start)).sort((a, b) => b - a);
-    const recentSpread = recentEnds.length >= 3 ? (recentEnds[0] - recentEnds[2]) / 86400000 / 0.7 : 0;
+    const viewport = this.ganttViewports.get(range);
+    const stored = viewport ?? this.plugin.settings.ganttZoom?.[range];
+    const defaultDays = ({ 1: 0.25, 3: 0.375, 7: 0.5, 30: 1, 90: 3, 365: 7 }[days] || 1);
+    const recentEnds = sessions.map(({ end }) => end).sort((a, b) => b - a);
+    const recentSpread = recentEnds.length >= 3 ? (recentEnds[0] - recentEnds[2]) / DAY_MS / 0.7 : 0;
     const recentZoom = days / Math.min(days, Math.max(defaultDays, recentSpread));
     const latest = entries.reduce<(typeof entries)[number] | undefined>(
       (latest, item) => !latest || item.left + item.width >= latest.left + latest.width ? item : latest, undefined
@@ -1173,7 +1185,8 @@ class InkTraceTimeline {
       const leftEdge = scroll.scrollLeft - plotOffset();
       const buffer = Math.max(200, scroll.clientWidth);
       const visibleStart = rangeStart + Math.max(0, leftEdge - buffer) / width * span;
-      const visibleEnd = rangeStart + Math.min(width, leftEdge + scroll.clientWidth + buffer) / width * span;
+      const lastTick = singleDate ? rangeEnd - 1 : rangeEnd;
+      const visibleEnd = Math.min(lastTick, rangeStart + (leftEdge + scroll.clientWidth + buffer) / width * span);
       const first = Math.ceil((visibleStart + offset) / step) * step - offset;
       const last = Math.floor((visibleEnd + offset) / step) * step - offset;
       const display = `${compact}:${step}:${first}:${last}`;
@@ -1226,18 +1239,24 @@ class InkTraceTimeline {
     const layoutLanes = () => {
       const laneEnds: number[] = [];
       const plotWidth = plot.clientWidth;
+      let labelOverflow = 0;
       for (const item of entries) {
         const { entry, left, width, dayRight, minimumLabelWidth, fullLabelWidth, preferredLabelWidth } = item;
         const start = left / 100 * plotWidth;
         const available = Math.max(0, dayRight / 100 * plotWidth - start);
-        const durationWidth = Math.min(width / 100 * plotWidth, available);
-        const showLabel = available >= minimumLabelWidth && (zoom > 1 || durationWidth >= minimumLabelWidth);
-        const cardWidth = Math.min(available, Math.max(5, durationWidth, showLabel ? preferredLabelWidth : 0));
+        const remainingPlotWidth = Math.max(0, plotWidth - start);
+        const durationWidth = Math.min(width / 100 * plotWidth, remainingPlotWidth);
+        const labelSpace = zoom > 1 ? available : Math.min(available, remainingPlotWidth);
+        const showLabel = labelSpace >= minimumLabelWidth && (zoom > 1 || durationWidth >= minimumLabelWidth);
+        const cardWidth = showLabel
+          ? Math.min(labelSpace, Math.max(durationWidth, preferredLabelWidth))
+          : Math.min(available, remainingPlotWidth, Math.max(5, durationWidth));
         item.visualEnd = start + cardWidth;
+        labelOverflow = Math.max(labelOverflow, item.visualEnd - plotWidth);
         entry.style.left = `${start}px`;
         entry.style.width = `${cardWidth}px`;
         const showStartMarker = durationWidth < 1;
-        const strokeWidth = showStartMarker ? Math.min(1, available) : durationWidth;
+        const strokeWidth = showStartMarker ? Math.min(1, cardWidth) : durationWidth;
         entry.style.setProperty('--inktrace-gantt-duration-width', `${strokeWidth}px`);
         entry.toggleClass('has-start-marker', showStartMarker);
         entry.toggleClass('is-compact', !showLabel);
@@ -1247,6 +1266,8 @@ class InkTraceTimeline {
         laneEnds[lane] = item.visualEnd + 5;
         entry.style.top = `${lane * laneHeight + 5}px`;
       }
+      // Extend the chart surface for labels while keeping the time scale fixed.
+      chart.style.setProperty('--inktrace-gantt-label-overflow', `${Math.ceil(labelOverflow)}px`);
       plot.style.height = `${Math.max(4, laneEnds.length) * laneHeight + 4}px`;
     };
     const updateViewportEmpty = () => {
@@ -1294,15 +1315,15 @@ class InkTraceTimeline {
     const persistPosition = () => {
       if (!plot.clientWidth) return;
       if (automatic) {
-        if (!this.plugin.settings.ganttZoom?.[days]) return;
+        if (!this.plugin.settings.ganttZoom?.[range]) return;
         const zooms = { ...this.plugin.settings.ganttZoom };
-        delete zooms[days];
+        delete zooms[range];
         this.plugin.settings.ganttZoom = zooms;
         this.plugin.scheduleSave();
         return;
       }
       const center = Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth));
-      this.plugin.settings.ganttZoom = { ...this.plugin.settings.ganttZoom, [days]: { scale: zoom, center } };
+      this.plugin.settings.ganttZoom = { ...this.plugin.settings.ganttZoom, [range]: { scale: zoom, center } };
       this.plugin.scheduleSave();
     };
     const queuePositionSave = () => {
@@ -1635,8 +1656,8 @@ class InkTraceTimeline {
   }
 
   updateCountdowns() {
-    const timeout = this.plugin.settings.idleTimeoutMinutes * 60000;
     for (const { session, state, fill } of this.liveRows) {
+      const timeout = this.plugin.getIdleTimeoutMs(session);
       const remaining = this.plugin.getRemainingTime(session);
       state.textContent = `距离暂停 ${formatCountdown(remaining)}`;
       fill.style.width = `${(1 - remaining / timeout) * 100}%`;
@@ -1730,18 +1751,24 @@ class InkTraceSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('空闲阈值（分钟）')
-      .setDesc('连续两次编辑超过这个时间后，上一段写作会结束。')
+      .setDesc('按 Enter 或离开输入框时保存。新阈值从下一个写作区段开始生效。')
       .addText((text) => {
-        text.inputEl.addClass('inktrace-setting-minutes');
-        text.inputEl.inputMode = 'numeric';
-        text.setPlaceholder('5').setValue(String(this.plugin.settings.idleTimeoutMinutes))
-          .onChange(async (value) => {
-            const minutes = Math.max(1, Math.min(120, Number(value) || 5));
-            this.plugin.settings.idleTimeoutMinutes = minutes;
-            for (const path of this.plugin.openSessions.keys()) this.plugin.scheduleFinalize(path);
-            this.plugin.updateCountdowns();
-            await this.plugin.saveSettings();
-          });
+        const input = text.inputEl;
+        input.addClass('inktrace-setting-minutes');
+        input.inputMode = 'numeric';
+        text.setPlaceholder('5').setValue(String(this.plugin.settings.idleTimeoutMinutes));
+        input.addEventListener('blur', async () => {
+          const minutes = Math.max(1, Math.min(120, Number(input.value) || 5));
+          text.setValue(String(minutes));
+          if (minutes === this.plugin.settings.idleTimeoutMinutes) return;
+          this.plugin.settings.idleTimeoutMinutes = minutes;
+          await this.plugin.saveSettings();
+        });
+        input.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' || event.isComposing) return;
+          event.preventDefault();
+          input.blur();
+        });
       });
   }
 
@@ -2129,7 +2156,7 @@ export default class InkTracePlugin extends Plugin {
     this.data = { version: 1, sessions: Array.isArray(stored.sessions) ? stored.sessions : [] };
     this.data.sessions = this.data.sessions.map((session) => {
       if (session.end) return session;
-      const end = new Date(new Date(session.lastActivityAt || session.start).getTime() + this.settings.idleTimeoutMinutes * 60000);
+      const end = new Date(Date.parse(session.lastActivityAt || session.start) + this.getIdleTimeoutMs(session));
       return { ...session, end: end.toISOString() };
     });
     if (!Array.isArray(this.data.sessions)) this.data.sessions = [];
@@ -2767,8 +2794,12 @@ export default class InkTracePlugin extends Plugin {
     return view?.file || null;
   }
 
+  getIdleTimeoutMs(session: WritingSession) {
+    return (session.idleTimeoutMinutes ?? this.settings.idleTimeoutMinutes) * 60000;
+  }
+
   getRemainingTime(session: WritingSession) {
-    const timeout = this.settings.idleTimeoutMinutes * 60000;
+    const timeout = this.getIdleTimeoutMs(session);
     return Math.min(timeout, Math.max(0, Date.parse(session.lastActivityAt) + timeout - Date.now()));
   }
 
@@ -2835,7 +2866,7 @@ export default class InkTracePlugin extends Plugin {
     const progress = this.settings.statusCountdownStyle === 'progress';
     statusProgress.hidden = !progress;
     statusIcon.hidden = progress;
-    const remainingPercent = 100 * remaining / (this.settings.idleTimeoutMinutes * 60000);
+    const remainingPercent = session ? 100 * remaining / this.getIdleTimeoutMs(session) : 0;
     statusProgressFill.style.width = `${remainingPercent}%`;
     statusProgress.setAttribute('aria-valuenow', String(Math.round(remainingPercent)));
     statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
@@ -2846,7 +2877,11 @@ export default class InkTracePlugin extends Plugin {
 
   updateCountdowns() {
     this.updateStatusCountdown();
-    for (const view of this.timelineViews) view.updateCountdowns();
+    const today = beijingDayStart(Date.now());
+    for (const view of this.timelineViews) {
+      if (!view.notePath && view.timelineDayStart !== today) view.render();
+      else view.updateCountdowns();
+    }
   }
 
   isExcluded(path: string) {
@@ -2882,9 +2917,9 @@ export default class InkTracePlugin extends Plugin {
   recordEdit(file: TFile) {
     const now = new Date();
     const filePath = file.path;
-    const timeoutMs = this.settings.idleTimeoutMinutes * 60000;
     const current = this.openSessions.get(filePath);
     if (current) {
+      const timeoutMs = this.getIdleTimeoutMs(current);
       const previous = new Date(current.lastActivityAt).getTime();
       const delta = now.getTime() - previous;
       if (delta <= timeoutMs) {
@@ -2913,7 +2948,8 @@ export default class InkTracePlugin extends Plugin {
       end: null,
       lastActivityAt: start.toISOString(),
       activeSeconds: 0,
-      editCount: 1
+      editCount: 1,
+      idleTimeoutMinutes: this.settings.idleTimeoutMinutes
     };
     this.data.sessions.push(session);
     this.openSessions.set(filePath, session);
@@ -2927,7 +2963,7 @@ export default class InkTracePlugin extends Plugin {
     this.timers.set(filePath, window.setTimeout(() => {
       const current = this.openSessions.get(filePath);
       if (!current || current.id !== session.id) return;
-      const end = new Date(new Date(current.lastActivityAt).getTime() + this.settings.idleTimeoutMinutes * 60000);
+      const end = new Date(Date.parse(current.lastActivityAt) + this.getIdleTimeoutMs(current));
       this.finalizeSession(filePath, end);
       this.scheduleSave();
       this.refreshViews();
@@ -3015,9 +3051,19 @@ export default class InkTracePlugin extends Plugin {
     }, 1000);
   }
 
-  getVisibleSessions(days: number) {
-    const threshold = Date.now() - days * 86400000;
-    return this.data.sessions.filter((session) => !this.isExcluded(session.filePath) && new Date(session.end || session.lastActivityAt).getTime() >= threshold);
+  getVisibleSessions(rangeStart: number, rangeEnd: number) {
+    const visible: TimelineSession[] = [];
+    for (const session of this.data.sessions) {
+      const firstEdit = Date.parse(session.start);
+      const lastEdit = Date.parse(session.lastActivityAt || session.start);
+      const start = Math.max(firstEdit, rangeStart);
+      const end = Math.min(lastEdit, rangeEnd);
+      if (!(start <= end) || this.isExcluded(session.filePath)) continue;
+      const activeSeconds = firstEdit === lastEdit ? session.activeSeconds
+        : session.activeSeconds * (end - start) / (lastEdit - firstEdit);
+      visible.push({ session, start, end, activeSeconds });
+    }
+    return visible;
   }
 
   getFileSystemDates(file: TFile): NoteDates {
@@ -3166,7 +3212,7 @@ export default class InkTracePlugin extends Plugin {
       const lastEdit = Date.parse(session.lastActivityAt || session.start);
       const end = Number.isFinite(lastEdit) ? Math.max(start, lastEdit) : start;
       const activeSeconds = Math.max(0, Number(session.activeSeconds) || 0);
-      const firstDay = Math.floor((start + BEIJING_OFFSET_MS) / DAY_MS) * DAY_MS - BEIJING_OFFSET_MS;
+      const firstDay = beijingDayStart(start);
       for (let dayStart = firstDay; dayStart <= end; dayStart += DAY_MS) {
         const date = new Date(dayStart + BEIJING_OFFSET_MS).toISOString().slice(0, 10);
         const day = getSessionDay(date);
@@ -3228,10 +3274,12 @@ export default class InkTracePlugin extends Plugin {
     this.refreshViews();
   }
 
-  getStats(days: number) {
-    const sessions = this.getVisibleSessions(days);
-    const notes = new Set(sessions.map((session) => session.filePath));
-    const activeDays = new Set(sessions.map((session) => beijingDateTime(session.start).slice(0, 10)));
+  getStats(sessions: TimelineSession[]) {
+    const notes = new Set(sessions.map(({ session }) => session.filePath));
+    const activeDays = new Set<number>();
+    for (const { start, end } of sessions) {
+      for (let day = beijingDayStart(start); day <= end; day += DAY_MS) activeDays.add(day);
+    }
     return {
       totalSeconds: sessions.reduce((total, session) => total + session.activeSeconds, 0),
       noteCount: notes.size,

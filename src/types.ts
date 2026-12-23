@@ -15,6 +15,7 @@ export interface WritingSession {
   lastActivityAt: string;
   activeSeconds: number;
   editCount: number;
+  idleTimeoutMinutes?: number;
 }
 
 export interface HeatmapDay {
