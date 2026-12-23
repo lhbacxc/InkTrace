@@ -89,9 +89,11 @@ const DEFAULT_SETTINGS = {
   moveInlineTags: true
 };
 
-type InkTraceSettings = typeof DEFAULT_SETTINGS & { ganttZoom?: Record<number, { scale: number; center: number }> };
+type InkTraceSettings = typeof DEFAULT_SETTINGS & { ganttZoom?: Record<number, { scale: number; center: number }>; ganttZoomLayoutVersion?: number };
 type StoredData = { version?: number; settings?: Partial<InkTraceSettings>; sessions?: WritingSession[] };
 type ScrollPosition = number | 'end';
+type GanttViewport = { scale: number; center: number; top: number };
+const TIMELINE_PANELS = ['.inktrace-heatmap', '.inktrace-vault-summary', '.inktrace-live-panel', '.inktrace-pending-panel', '.inktrace-timeline-panel'];
 type OpenNote = (path: string, newTab?: boolean) => Promise<void>;
 type SnapshotMarkers = Map<string, { session: WritingSession; button: HTMLElement }[]>;
 type HeatmapMetric = { name: string; label: string; value: (day: HeatmapDay) => number };
@@ -395,9 +397,12 @@ class InkTraceTimeline {
   declare openFile: OpenNote;
   declare showTitle: boolean;
   declare ganttScrolls: Map<number, ScrollPosition>;
+  declare ganttViewports: Map<number, GanttViewport>;
+  declare readGanttViewport?: () => GanttViewport | undefined;
   declare heatmapScrolls: Map<string, ScrollPosition>;
   declare overviewScroll: number;
   declare ganttResize?: ResizeObserver;
+  declare ganttCleanup?: () => void;
   declare heatmapResize?: ResizeObserver;
   declare ganttHover?: HTMLDivElement | null;
   declare heatmapPanel?: { key: string; section: HTMLDivElement; calendar: HeatmapCalendar } | null;
@@ -419,6 +424,7 @@ class InkTraceTimeline {
     this.openFile = openFile;
     this.showTitle = showTitle;
     this.ganttScrolls = new Map();
+    this.ganttViewports = new Map();
     this.heatmapScrolls = new Map();
     this.overviewScroll = 0;
   }
@@ -429,6 +435,41 @@ class InkTraceTimeline {
     this.render();
   }
 
+  captureView() {
+    const heatmapScrolls = new Map(this.heatmapScrolls);
+    const heatmap = this.heatmapPanel?.calendar.scroll;
+    if (heatmap?.clientWidth && this.renderedHeatmapScrollKey) {
+      const max = heatmap.scrollWidth - heatmap.clientWidth;
+      heatmapScrolls.set(this.renderedHeatmapScrollKey, max > 1 && heatmap.scrollLeft >= max - 2 ? 'end' : heatmap.scrollLeft);
+    }
+    const ganttViewports = new Map(this.ganttViewports);
+    const gantt = this.readGanttViewport?.();
+    if (gantt && this.renderedDays !== undefined) ganttViewports.set(this.renderedDays, gantt);
+    const top = this.host.getBoundingClientRect().top;
+    const panel = TIMELINE_PANELS.find((selector) => (this.host.querySelector(selector)?.getBoundingClientRect().bottom ?? 0) > top);
+    const panelTop = panel ? this.host.querySelector(panel)?.getBoundingClientRect().top : undefined;
+    return {
+      heatmapPeriod: this.heatmapPeriod, heatmapMetric: this.heatmapMetric, heatmapSelectedDay: this.heatmapSelectedDay,
+      heatmapScrolls, ganttViewports, panel, panelOffset: this.host.scrollTop > 0 && panelTop !== undefined ? panelTop - top : undefined
+    };
+  }
+
+  restoreView(view: ReturnType<InkTraceTimeline['captureView']>) {
+    this.heatmapPeriod = view.heatmapPeriod;
+    this.heatmapMetric = view.heatmapMetric;
+    this.heatmapSelectedDay = view.heatmapSelectedDay;
+    this.heatmapScrolls = view.heatmapScrolls;
+    this.ganttScrolls.clear();
+    this.ganttViewports = view.ganttViewports;
+    this.overviewScroll = 0;
+    this.render(true);
+    const destination = view.panel && this.host.querySelector(view.panel);
+    if (destination && view.panelOffset !== undefined) {
+      this.host.scrollTop += destination.getBoundingClientRect().top - this.host.getBoundingClientRect().top - view.panelOffset;
+    }
+    this.overviewScroll = this.host.scrollTop;
+  }
+
   applyTheme() {
     const theme = this.plugin.settings.timelineTheme;
     this.host.dataset.inktraceTheme = theme;
@@ -436,6 +477,7 @@ class InkTraceTimeline {
   }
 
   unmount() {
+    this.ganttCleanup?.();
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
@@ -446,7 +488,12 @@ class InkTraceTimeline {
     this.host.empty();
   }
 
-  render() {
+  render(copyingView = false) {
+    const ganttViewport = this.readGanttViewport?.();
+    if (!copyingView && ganttViewport && this.renderedDays !== undefined) this.ganttViewports.set(this.renderedDays, ganttViewport);
+    this.readGanttViewport = undefined;
+    this.ganttCleanup?.();
+    this.ganttCleanup = undefined;
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
@@ -455,7 +502,7 @@ class InkTraceTimeline {
     const days = this.plugin.settings.timelineDays;
     const previousScroll = this.host.scrollTop;
     const samePage = this.renderedNotePath === this.notePath;
-    if (!this.renderedNotePath && this.host.firstElementChild) {
+    if (!copyingView && !this.renderedNotePath && this.host.firstElementChild) {
       this.overviewScroll = previousScroll;
       const gantt = this.host.querySelector('.inktrace-gantt-scroll');
       const heatmap = this.host.querySelector('.inktrace-heatmap-scroll');
@@ -524,7 +571,8 @@ class InkTraceTimeline {
       option.selected = this.plugin.settings.timelineDays === days;
     });
     select.addEventListener('change', async () => {
-      this.plugin.settings.timelineDays = Number(select.value);
+      const days = Number(select.value);
+      this.plugin.settings.timelineDays = days;
       await this.plugin.saveSettings();
       this.plugin.refreshViews();
     });
@@ -588,10 +636,14 @@ class InkTraceTimeline {
       { name: 'time', label: '写作时长', value: (day) => day.seconds },
       { name: 'sessions', label: '写作区段', value: (day) => day.sessions }
     ];
-    const period = this.heatmapPeriod || 'recent';
+    const period = this.plugin.heatmapPeriod || this.heatmapPeriod || 'recent';
     const recentPeriods: Partial<Record<string, number>> = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
     this.heatmapPeriod = period === 'all' || recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
-    const metric = metrics.find((entry) => entry.name === this.heatmapMetric) || metrics[0];
+    this.plugin.heatmapPeriod = this.heatmapPeriod;
+    const metric = metrics.find((entry) => entry.name === (this.plugin.heatmapMetric || this.heatmapMetric)) || metrics[0];
+    this.heatmapMetric = metric.name;
+    this.plugin.heatmapMetric = metric.name;
+    this.heatmapSelectedDay = this.plugin.heatmapSelectedDay;
     const allTime = this.heatmapPeriod === 'all';
     const recentDays = recentPeriods[this.heatmapPeriod];
     const start = allTime ? firstActivity : recentDays ? today - (recentDays - 1) * DAY_MS : Date.UTC(Number(this.heatmapPeriod), 0, 1);
@@ -620,7 +672,7 @@ class InkTraceTimeline {
     const metricSelect = metricControl.createEl('select', { attr: { 'aria-label': '热力图统计指标' } });
     setIcon(metricControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
     for (const entry of metrics) metricSelect.createEl('option', { value: entry.name, text: entry.label }).selected = entry.name === metric.name;
-    metricSelect.addEventListener('change', () => { this.heatmapMetric = metricSelect.value; this.render(); });
+    metricSelect.addEventListener('change', () => this.plugin.setSharedHeatmapState({ metric: metricSelect.value }));
     const periodControl = controls.createSpan({ cls: 'inktrace-range-control' });
     const periodSelect = periodControl.createEl('select', { attr: { 'aria-label': '热力图日期范围' } });
     setIcon(periodControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
@@ -628,7 +680,7 @@ class InkTraceTimeline {
     periodSelect.createEl('option', { value: 'all', text: '全部时间' });
     for (const year of years) periodSelect.createEl('option', { value: String(year), text: `${year} 年` });
     periodSelect.value = this.heatmapPeriod;
-    periodSelect.addEventListener('change', () => { this.heatmapPeriod = periodSelect.value; this.render(); });
+    periodSelect.addEventListener('change', () => this.plugin.setSharedHeatmapState({ period: periodSelect.value }));
     const styles = controls.createDiv({ cls: 'inktrace-heatmap-styles', attr: { role: 'group', 'aria-label': '热力图样式' } });
     for (const value of Object.keys(HEATMAP_STYLES) as (keyof typeof HEATMAP_STYLES)[]) {
       const { label, icon } = HEATMAP_STYLES[value];
@@ -655,9 +707,7 @@ class InkTraceTimeline {
     const calendars = years.map((year) => {
       const row = scroll.createDiv({ cls: 'inktrace-heatmap-year', attr: { 'data-year': String(year) } });
       const openYear = (date?: string) => {
-        this.heatmapSelectedDay = date;
-        this.heatmapPeriod = String(year);
-        this.render();
+        this.plugin.setSharedHeatmapState({ day: date, period: String(year) });
       };
       const heading = row.createEl('button', { cls: 'inktrace-heatmap-year-heading', attr: { type: 'button', 'aria-label': `查看 ${year} 年详情` } });
       heading.createSpan({ text: `${year} 年` });
@@ -745,7 +795,8 @@ class InkTraceTimeline {
     const bars = isBars ? createHeatmapBars(scroll, weeks, label, style === 'hatched', Boolean(annual)) : null;
     const grid = bars?.root ?? scroll.createDiv({ cls: 'inktrace-heatmap-grid', attr: { role: 'group', 'aria-label': label } });
     if (!annual && (!this.heatmapSelectedDay || !dates.includes(this.heatmapSelectedDay))) {
-      this.heatmapSelectedDay = [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
+      this.heatmapSelectedDay = this.plugin.heatmapSelectedDay || [...dates].reverse().find((date) => activity.has(date)) || dates.at(-1);
+      this.plugin.heatmapSelectedDay = this.heatmapSelectedDay;
     }
     let selectedCell: HeatmapCell | undefined;
     const cells = new Map<string, HeatmapCell>();
@@ -916,7 +967,7 @@ class InkTraceTimeline {
       if (!date) return;
       selectedCell?.setAttribute('aria-pressed', 'false');
       if (selectedCell) selectedCell.tabIndex = -1;
-      this.heatmapSelectedDay = date;
+      this.plugin.setSharedHeatmapState({ day: date });
       selectedCell = cells.get(date);
       selectedCell?.setAttribute('aria-pressed', 'true');
       if (selectedCell) selectedCell.tabIndex = 0;
@@ -957,7 +1008,7 @@ class InkTraceTimeline {
   renderGantt(container: HTMLElement, sessions: WritingSession[], revision: number, scrollPosition?: ScrollPosition) {
     const rangeEnd = Date.now();
     const days = this.plugin.settings.timelineDays;
-    const span = days * 86400000;
+    const span = days * DAY_MS;
     const rangeStart = rangeEnd - span;
     const heading = container.createDiv({ cls: 'inktrace-gantt-meta' });
     const timeLabel = heading.createSpan({ cls: 'inktrace-gantt-timezone' });
@@ -981,25 +1032,47 @@ class InkTraceTimeline {
     const axis = chart.createDiv({ cls: 'inktrace-gantt-axis' });
     const plot = chart.createDiv({ cls: 'inktrace-gantt-plot' });
     const grid = plot.createDiv({ cls: 'inktrace-gantt-grid' });
-    const offset = 8 * 3600000;
+    scroll.style.position = 'relative';
+    const emptyViewport = scroll.createDiv({ cls: 'inktrace-gantt-empty-viewport', text: '当前视口暂无写作区段' });
+    emptyViewport.hidden = true;
+    const offset = BEIJING_OFFSET_MS;
     const markers: SnapshotMarkers = new Map();
-    const entries: { entry: HTMLDivElement; left: number; width: number }[] = [];
+    const entries: { entry: HTMLDivElement; left: number; width: number; dayLeft: number; dayRight: number; annotationWidth: number; name: string; time: string }[] = [];
     const minimumBarWidth = 5;
+    const laneHeight = 44;
+    plot.style.setProperty('--inktrace-gantt-lane-height', `${laneHeight}px`);
     const hideHover = () => this.hideGanttHover();
     const ordered = [...sessions].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
-    for (const session of ordered) {
-      const end = Date.parse(session.lastActivityAt || session.start);
-      if (end < rangeStart) continue;
+    const segments = ordered.flatMap((session) => {
+      const last = Date.parse(session.lastActivityAt || session.start);
       const start = Math.max(rangeStart, Date.parse(session.start));
-      if (start > rangeEnd) continue;
+      const end = Math.min(last, rangeEnd);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return [];
+      const parts = [];
+      const firstDay = Math.floor((start + offset) / DAY_MS) * DAY_MS - offset;
+      for (let day = firstDay; day < end || day === firstDay; day += DAY_MS) {
+        parts.push({ session, start: Math.max(start, day), end: Math.min(end, day + DAY_MS), day });
+      }
+      return parts;
+    });
+    for (const { session, start, end, day } of segments.sort((a, b) => a.start - b.start)) {
       const left = (start - rangeStart) / span * 100;
-      const width = Math.max(0, (Math.min(end, rangeEnd) - start) / span * 100);
+      const width = (end - start) / span * 100;
+      const dayLeft = Math.max(0, (day - rangeStart) / span * 100);
+      const dayRight = Math.min(100, (day + DAY_MS - rangeStart) / span * 100);
       const entry = plot.createDiv({ cls: 'inktrace-gantt-entry' });
-      entries.push({ entry, left, width });
+      const name = noteName(session.filePath);
+      const startDate = formatDateTime(start);
+      const endDate = formatDateTime(end);
+      const endTime = end === day + DAY_MS ? '24:00' : endDate.slice(11, 16);
+      const time = startDate.slice(0, 16) === endDate.slice(0, 16)
+        ? startDate.slice(11, 16) : `${startDate.slice(11, 16)} – ${endTime}`;
+      entries.push({ entry, left, width, dayLeft, dayRight, annotationWidth: 0, name, time });
       entry.style.left = `${left}%`;
-      entry.style.width = `max(${minimumBarWidth}px, ${width}%)`;
       this.setSessionColor(entry, session.filePath);
-      const note = entry.createEl('button', { cls: 'inktrace-gantt-note', text: noteName(session.filePath) });
+      const note = entry.createEl('button', { cls: 'inktrace-gantt-note' });
+      note.createSpan({ cls: 'inktrace-gantt-note-name', text: name });
+      note.createSpan({ cls: 'inktrace-gantt-note-time', text: time });
       const showNote = () => { this.notePath = session.filePath; this.render(); };
       note.addEventListener('click', showNote);
       const marker = entry.createEl('button', { cls: 'inktrace-gantt-snapshot' });
@@ -1041,13 +1114,34 @@ class InkTraceTimeline {
       noteMarkers.push({ session, button: entry });
       markers.set(session.filePath, noteMarkers);
     }
+    if (entries.length) {
+      const canvas = plot.ownerDocument.createElement('canvas');
+      const context = canvas.getContext('2d');
+      const nameStyle = getComputedStyle(entries[0].entry.querySelector('.inktrace-gantt-note-name')!);
+      const timeStyle = getComputedStyle(entries[0].entry.querySelector('.inktrace-gantt-note-time')!);
+      const measure = (value: string, style: CSSStyleDeclaration) => {
+        if (!context) return 106;
+        context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        return context.measureText(value).width;
+      };
+      for (const item of entries) {
+        item.annotationWidth = Math.max(48, Math.min(144, Math.ceil(Math.max(measure(item.name, nameStyle), measure(item.time, timeStyle)) + 12)));
+      }
+    }
     this.renderGanttLegend(legend, plot, markers);
-    const stored = this.plugin.settings.ganttZoom?.[days];
-    let zoom = Math.max(1, Math.min(1024, Number(stored?.scale) || 1));
+    const viewport = this.ganttViewports.get(days);
+    const stored = viewport ?? this.plugin.settings.ganttZoom?.[days];
+    const defaultDays = ({ 1: 0.25, 7: 0.5, 30: 1, 90: 3, 365: 7 }[days] || 1);
+    const recentEnds = ordered.map((session) => Date.parse(session.lastActivityAt || session.start)).sort((a, b) => b - a);
+    const recentSpread = recentEnds.length >= 3 ? (recentEnds[0] - recentEnds[2]) / 86400000 / 0.7 : 0;
+    const defaultZoom = days / Math.min(days, Math.max(defaultDays, recentSpread));
+    const latest = ordered.reduce((latest, session) => Math.max(latest, Math.min(rangeEnd, Date.parse(session.lastActivityAt || session.start))), rangeStart);
+    const defaultPosition = () => plotOffset() + (latest - rangeStart) / span * plot.clientWidth - scroll.clientWidth * 0.75;
+    let zoom = Math.max(1, Math.min(1024, Number(stored?.scale) || defaultZoom));
     const plotOffset = () => plot.getBoundingClientRect().left - scroll.getBoundingClientRect().left + scroll.scrollLeft;
+    const ticks = new Map<number, { label: HTMLSpanElement; line: HTMLDivElement; width: number }>();
+    let tickDisplay = '';
     const renderTicks = () => {
-      axis.empty();
-      grid.empty();
       const width = plot.clientWidth;
       if (!width) return;
       const compact = scroll.clientWidth < 480;
@@ -1057,19 +1151,52 @@ class InkTraceTimeline {
         .find((seconds) => seconds >= minStep) || 10368000;
       const step = stepSeconds * 1000;
       const leftEdge = scroll.scrollLeft - plotOffset();
-      const visibleStart = rangeStart + Math.max(0, leftEdge - 105) / width * span;
-      const visibleEnd = rangeStart + Math.min(width, leftEdge + scroll.clientWidth + 105) / width * span;
-      for (let tick = Math.ceil((visibleStart + offset) / step) * step - offset; tick <= visibleEnd; tick += step) {
-        const left = `${(tick - rangeStart) / span * 100}%`;
-        const date = formatDateTime(tick);
-        const text = compact && stepSeconds < 86400
-          ? date.slice(11, stepSeconds < 60 ? 19 : 16)
-          : date.slice(5, stepSeconds < 60 ? 19 : stepSeconds < 86400 ? 16 : 10);
-        const label = axis.createSpan({ text, attr: { title: date } });
-        label.style.left = left;
+      const buffer = Math.max(200, scroll.clientWidth);
+      const visibleStart = rangeStart + Math.max(0, leftEdge - buffer) / width * span;
+      const visibleEnd = rangeStart + Math.min(width, leftEdge + scroll.clientWidth + buffer) / width * span;
+      const first = Math.ceil((visibleStart + offset) / step) * step - offset;
+      const last = Math.floor((visibleEnd + offset) / step) * step - offset;
+      const display = `${compact}:${step}:${first}:${last}`;
+      if (display !== tickDisplay) {
+        tickDisplay = display;
+        for (const [tick, elements] of ticks) {
+          if (tick >= first && tick <= last && (tick + offset) % step === 0) continue;
+          elements.label.remove();
+          elements.line.remove();
+          ticks.delete(tick);
+        }
+        for (let tick = first; tick <= last; tick += step) {
+          const left = `${(tick - rangeStart) / span * 100}%`;
+          const date = formatDateTime(tick);
+          const text = compact && stepSeconds < 86400
+            ? date.slice(11, stepSeconds < 60 ? 19 : 16)
+            : date.slice(5, stepSeconds < 60 ? 19 : stepSeconds < 86400 ? 16 : 10);
+          const major = (tick + offset) % DAY_MS === 0;
+          let elements = ticks.get(tick);
+          if (!elements) {
+            const label = axis.createSpan({ cls: major ? 'is-major' : '', attr: { title: date } });
+            label.style.left = left;
+            const line = grid.createDiv({ cls: `inktrace-gantt-gridline${major ? ' is-major' : ''}` });
+            line.style.left = left;
+            elements = { label, line, width: 0 };
+            ticks.set(tick, elements);
+          }
+          const caption = major ? `${date.slice(5, 10)}${step < DAY_MS ? ' · 00:00' : ''}` : text;
+          if (elements.label.textContent !== caption) {
+            elements.label.textContent = caption;
+            elements.width = elements.label.offsetWidth;
+          }
+        }
+      }
+      const dayWidth = DAY_MS / span * width;
+      const firstMidnight = Math.ceil((rangeStart + offset) / DAY_MS) * DAY_MS - offset;
+      grid.toggleClass('has-daily-lines', step > DAY_MS && dayWidth >= 8);
+      grid.style.setProperty('--inktrace-gantt-day-width', `${dayWidth}px`);
+      grid.style.backgroundPositionX = `${(firstMidnight - rangeStart) / span * width}px`;
+      for (const [tick, elements] of ticks) {
         const center = (tick - rangeStart) / span * width - leftEdge;
-        if (center - label.offsetWidth / 2 < 0 || center + label.offsetWidth / 2 > scroll.clientWidth) label.style.visibility = 'hidden';
-        grid.createDiv({ cls: 'inktrace-gantt-gridline' }).style.left = left;
+        const visible = center - elements.width / 2 >= 2 && center + elements.width / 2 <= scroll.clientWidth - 2;
+        elements.label.style.visibility = visible ? 'visible' : 'hidden';
       }
     };
     const layout = () => {
@@ -1077,65 +1204,197 @@ class InkTraceTimeline {
       const margins = parseFloat(style.marginLeft) + parseFloat(style.marginRight);
       const baseWidth = Math.max(120, scroll.clientWidth - margins);
       chart.style.width = `${Math.floor(baseWidth * zoom)}px`;
+      layoutLanes();
+    };
+    const layoutLanes = () => {
       const laneEnds: number[] = [];
-      const plotWidth = plot.clientWidth || baseWidth * zoom;
-      for (const { entry, left, width } of entries) {
+      const plotWidth = plot.clientWidth;
+      const positions = entries.map(({ entry, left, width, dayLeft, dayRight, annotationWidth: labelWidth }) => {
         const start = left / 100 * plotWidth;
-        const barWidth = Math.max(minimumBarWidth, width / 100 * plotWidth);
-        let lane = laneEnds.findIndex((right) => right <= start);
+        const dayStart = dayLeft / 100 * plotWidth;
+        const dayEnd = dayRight / 100 * plotWidth;
+        const barWidth = Math.min(Math.max(minimumBarWidth, width / 100 * plotWidth), dayEnd - dayStart);
+        const barStart = Math.min(start, dayEnd - barWidth);
+        const compact = barWidth < 72;
+        const before = barStart - dayStart;
+        const after = dayEnd - barStart - barWidth;
+        const annotationBefore = after < labelWidth + 3 && before > after;
+        const available = annotationBefore ? before : after;
+        const annotationWidth = compact && zoom > 1 && available >= 51 ? Math.min(available, labelWidth + 3) : 0;
+        const visualStart = annotationBefore ? barStart - annotationWidth : barStart;
+        const visualEnd = barStart + barWidth + (annotationBefore ? 0 : annotationWidth);
+        entry.style.left = `${barStart}px`;
+        entry.style.width = `${barWidth}px`;
+        entry.style.setProperty('--inktrace-gantt-annotation-width', `${Math.max(0, annotationWidth - 3)}px`);
+        entry.toggleClass('is-compact', compact);
+        entry.toggleClass('has-annotation', annotationWidth > 0);
+        entry.toggleClass('annotation-before', annotationBefore);
+        entry.toggleClass('has-time-label', barWidth >= 122);
+        return { entry, visualStart, visualEnd };
+      });
+      positions.sort((a, b) => a.visualStart - b.visualStart);
+      for (const { entry, visualStart, visualEnd } of positions) {
+        let lane = laneEnds.findIndex((right) => right <= visualStart);
         if (lane < 0) lane = laneEnds.length;
-        laneEnds[lane] = start + barWidth + 3;
-        entry.toggleClass('is-compact', barWidth < 72);
-        entry.style.top = `${lane * 28 + 5}px`;
+        laneEnds[lane] = visualEnd + 5;
+        entry.style.top = `${lane * laneHeight + 5}px`;
       }
-      plot.style.height = `${Math.max(1, laneEnds.length) * 28 + 4}px`;
+      plot.style.height = `${Math.max(4, laneEnds.length) * laneHeight + 4}px`;
+    };
+    const updateViewportEmpty = () => {
+      const plotWidth = plot.clientWidth;
+      if (!plotWidth || !scroll.clientWidth) return;
+      const leftEdge = scroll.scrollLeft - plotOffset();
+      const rightEdge = leftEdge + scroll.clientWidth;
+      const visible = entries.some(({ left, width }) => {
+        const start = left / 100 * plotWidth;
+        const end = start + width / 100 * plotWidth;
+        return end >= leftEdge && start <= rightEdge;
+      });
+      emptyViewport.hidden = visible || !entries.length;
+      if (!emptyViewport.hidden) {
+        emptyViewport.style.left = `${scroll.scrollLeft + scroll.clientWidth / 2}px`;
+        emptyViewport.style.top = `${scroll.scrollTop + scroll.clientHeight / 2}px`;
+      }
     };
     if (!entries.length) plot.createDiv({ cls: 'inktrace-live-empty', text: '该时段没有正文编辑记录。' });
-    const zoomLabel = heading.createSpan({ cls: 'inktrace-zoom-label', attr: { title: '在图上按 Ctrl + 滚轮缩放' } });
-    const updateZoomLabel = () => { zoomLabel.textContent = `Ctrl + 滚轮 · ${Number(zoom.toFixed(2))}×`; };
+    const controls = heading.createDiv({ cls: 'inktrace-gantt-controls' });
+    const zoomLabel = controls.createSpan({ cls: 'inktrace-zoom-label', attr: { title: '在图上按 Ctrl + 滚轮缩放' } });
+    const updateZoomLabel = () => { zoomLabel.textContent = `${Number(zoom.toFixed(2))}×`; };
     layout();
+    updateViewportEmpty();
     updateZoomLabel();
     const place = () => {
       const center = stored?.center;
-      scroll.scrollLeft = typeof scrollPosition === 'number' ? scrollPosition : scrollPosition === 'end' || zoom === 1 || center === undefined || !Number.isFinite(center)
-        ? scroll.scrollWidth : plotOffset() + center * plot.clientWidth - scroll.clientWidth / 2;
+      scroll.scrollLeft = typeof scrollPosition === 'number' ? scrollPosition : scrollPosition === 'end' || zoom === 1
+        ? scroll.scrollWidth : center === undefined || !Number.isFinite(center)
+          ? defaultPosition() : plotOffset() + center * plot.clientWidth - scroll.clientWidth / 2;
+      scroll.scrollTop = viewport?.top ?? 0;
     };
     place();
+    this.readGanttViewport = () => plot.clientWidth && scroll.clientWidth ? {
+      scale: zoom, center: Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth)),
+      top: scroll.scrollTop
+    } : undefined;
     let previousWidth = scroll.clientWidth;
     let previousMax = scroll.scrollWidth - previousWidth;
-    renderTicks();
-    scroll.addEventListener('scroll', () => { hideHover(); renderTicks(); }, { passive: true });
-    this.ganttResize = new ResizeObserver(() => {
-      if (!scroll.clientWidth) return;
-      hideHover();
-      const atEnd = scroll.scrollLeft >= previousMax - 2;
-      layout();
-      if (!previousWidth) place();
-      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
-      previousWidth = scroll.clientWidth;
-      previousMax = scroll.scrollWidth - previousWidth;
-      renderTicks();
-    });
-    this.ganttResize.observe(scroll);
-    scroll.addEventListener('wheel', (event) => {
-      if (!event.ctrlKey || !event.deltaY) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 100 : event.deltaY;
-      const nextZoom = Math.max(1, Math.min(1024, zoom * Math.exp(-Math.max(-120, Math.min(120, delta)) / 240)));
-      if (nextZoom === zoom || !plot.clientWidth) return;
-      const pointer = event.clientX - scroll.getBoundingClientRect().left;
-      const anchor = Math.max(0, Math.min(1, (scroll.scrollLeft + pointer - plotOffset()) / plot.clientWidth));
-      zoom = nextZoom;
-      layout();
-      scroll.scrollLeft = plotOffset() + anchor * plot.clientWidth - pointer;
-      previousMax = scroll.scrollWidth - scroll.clientWidth;
-      renderTicks();
-      updateZoomLabel();
+    const frameWindow = scroll.ownerDocument.defaultView ?? window;
+    let animationFrame = 0;
+    let scrollFrame = 0;
+    let savePositionTimer = 0;
+    let targetZoom = zoom;
+    const persistPosition = () => {
+      if (!plot.clientWidth) return;
       const center = Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth));
       this.plugin.settings.ganttZoom = { ...this.plugin.settings.ganttZoom, [days]: { scale: zoom, center } };
       this.plugin.scheduleSave();
+    };
+    const queuePositionSave = () => {
+      frameWindow.clearTimeout(savePositionTimer);
+      savePositionTimer = frameWindow.setTimeout(() => {
+        savePositionTimer = 0;
+        persistPosition();
+      }, 200);
+    };
+    const cancelZoom = () => {
+      if (!animationFrame) return;
+      frameWindow.cancelAnimationFrame(animationFrame);
+      animationFrame = 0;
+      targetZoom = zoom;
+      chart.removeClass('is-zooming');
+    };
+    this.ganttCleanup = () => {
+      const moving = animationFrame || savePositionTimer;
+      cancelZoom();
+      frameWindow.cancelAnimationFrame(scrollFrame);
+      frameWindow.clearTimeout(savePositionTimer);
+      if (moving) persistPosition();
+    };
+    renderTicks();
+    scroll.addEventListener('scroll', () => {
+      hideHover();
+      if (!animationFrame && !scrollFrame) {
+        scrollFrame = frameWindow.requestAnimationFrame(() => {
+          scrollFrame = 0;
+          renderTicks();
+          updateViewportEmpty();
+        });
+      }
+      if (!animationFrame) queuePositionSave();
+    }, { passive: true });
+    this.ganttResize = new ResizeObserver(() => {
+      const width = scroll.clientWidth;
+      if (!width || width === previousWidth) return;
+      cancelZoom();
+      hideHover();
+      const atEnd = scroll.scrollLeft >= previousMax - 2;
+      const center = (scroll.scrollLeft + previousWidth / 2 - plotOffset()) / plot.clientWidth;
+      layout();
+      if (!previousWidth) place();
+      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
+      else if (Number.isFinite(center)) scroll.scrollLeft = plotOffset() + center * plot.clientWidth - width / 2;
+      previousWidth = width;
+      previousMax = scroll.scrollWidth - previousWidth;
+      renderTicks();
+      updateViewportEmpty();
+    });
+    this.ganttResize.observe(scroll);
+    const setZoom = (nextZoom: number, pointer: number, reset = false) => {
+      if (!plot.clientWidth) return;
+      frameWindow.cancelAnimationFrame(animationFrame);
+      frameWindow.clearTimeout(savePositionTimer);
+      savePositionTimer = 0;
+      hideHover();
+      targetZoom = Math.max(1, Math.min(1024, nextZoom));
+      const startZoom = zoom;
+      const anchor = Math.max(0, Math.min(1, (scroll.scrollLeft + pointer - plotOffset()) / plot.clientWidth));
+      const destination = reset ? (targetZoom === 1 ? 1 : (latest - rangeStart) / span) : anchor;
+      const destinationPointer = reset ? scroll.clientWidth * (targetZoom === 1 ? 1 : 0.75) : pointer;
+      const duration = frameWindow.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220;
+      const started = frameWindow.performance.now();
+      chart.addClass('is-zooming');
+      const animate = (now: number) => {
+        const progress = duration ? Math.min(1, (now - started) / duration) : 1;
+        const eased = 1 - Math.pow(1 - progress, 3);
+        zoom = startZoom * Math.pow(targetZoom / startZoom, eased);
+        layout();
+        const position = anchor + (destination - anchor) * eased;
+        const screenPosition = pointer + (destinationPointer - pointer) * eased;
+        scroll.scrollLeft = plotOffset() + position * plot.clientWidth - screenPosition;
+        previousMax = scroll.scrollWidth - scroll.clientWidth;
+        renderTicks();
+        updateViewportEmpty();
+        updateZoomLabel();
+        if (progress < 1) {
+          animationFrame = frameWindow.requestAnimationFrame(animate);
+          return;
+        }
+        animationFrame = 0;
+        chart.removeClass('is-zooming');
+        persistPosition();
+      };
+      animationFrame = frameWindow.requestAnimationFrame(animate);
+    };
+    for (const [text, title, factor] of [['−', '缩小', 0.5], ['+', '放大', 2]] as const) {
+      const button = controls.createEl('button', { text, attr: { 'aria-label': title, title } });
+      button.addEventListener('click', () => setZoom(targetZoom * factor, scroll.clientWidth / 2));
+    }
+    controls.createEl('button', { text: '适应范围' }).addEventListener('click', () => setZoom(1, scroll.clientWidth / 2, true));
+    controls.createEl('button', { text: '默认视图' }).addEventListener('click', () => setZoom(defaultZoom, scroll.clientWidth / 2, true));
+    scroll.addEventListener('wheel', (event) => {
+      if (!event.ctrlKey || !event.deltaY) {
+        cancelZoom();
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 100 : event.deltaY;
+      const nextZoom = Math.max(1, Math.min(1024, targetZoom * Math.exp(-Math.max(-120, Math.min(120, delta)) / 240)));
+      if (nextZoom === targetZoom || !plot.clientWidth) return;
+      const pointer = event.clientX - scroll.getBoundingClientRect().left;
+      setZoom(nextZoom, pointer);
     }, { passive: false });
+    scroll.addEventListener('pointerdown', cancelZoom, { passive: true });
     void this.updateSnapshotMarkers(markers, revision);
   }
 
@@ -1332,6 +1591,8 @@ class InkTraceTimeline {
       const title = fileRow.createDiv({ cls: 'inktrace-live-title' });
       title.createSpan({ text: noteName(session.filePath) });
       const state = title.createSpan({ cls: 'inktrace-live-state' });
+      title.createEl('button', { cls: 'inktrace-live-finish', text: '结束本次写作' })
+        .addEventListener('click', () => void this.plugin.finishWriting(session.filePath));
       const track = fileRow.createDiv({ cls: 'inktrace-progress-track' });
       const fill = track.createDiv({ cls: 'inktrace-progress-fill' });
       this.liveRows.push({ session, state, fill });
@@ -1783,6 +2044,9 @@ export default class InkTracePlugin extends Plugin {
   declare openSessions: Map<string, WritingSession>;
   declare timers: Map<string, number>;
   declare timelineViews: Set<InkTraceTimeline>;
+  declare heatmapPeriod?: string;
+  declare heatmapMetric?: string;
+  declare heatmapSelectedDay?: string;
   declare snapshotTimes: Map<string, { expires: number; result: Promise<SnapshotTime[] | null> }>;
   declare suppressedPaths: Set<string>;
   declare lastBodyByPath: Map<string, string>;
@@ -1795,6 +2059,7 @@ export default class InkTracePlugin extends Plugin {
   declare completionWrites: WeakSet<TFile>;
   declare saveTimer: number | null;
   declare viewRefreshTimer: number | null;
+  declare dataWriteQueue: Promise<unknown>;
   declare frontmatterWriteQueue: Promise<unknown>;
   declare bulkInitialization: Promise<BulkInitializationReport> | null;
   declare unloading?: boolean;
@@ -1810,6 +2075,10 @@ export default class InkTracePlugin extends Plugin {
   async onload() {
     const stored: StoredData = await this.loadData() || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
+    if (this.settings.ganttZoomLayoutVersion !== 1) {
+      this.settings.ganttZoom = Object.fromEntries(Object.entries(this.settings.ganttZoom || {}).filter(([, value]) => value.scale !== 1));
+      this.settings.ganttZoomLayoutVersion = 1;
+    }
     if (!Object.hasOwn(TIMELINE_THEMES, this.settings.timelineTheme)) this.settings.timelineTheme = DEFAULT_SETTINGS.timelineTheme;
     if (!Object.hasOwn(HEATMAP_STYLES, this.settings.heatmapStyle)) this.settings.heatmapStyle = DEFAULT_SETTINGS.heatmapStyle;
     this.settings.heatmapFitWidth = this.settings.heatmapFitWidth !== false;
@@ -1837,6 +2106,8 @@ export default class InkTracePlugin extends Plugin {
     this.openSessions = new Map();
     this.timers = new Map();
     this.timelineViews = new Set();
+    this.heatmapPeriod = 'recent';
+    this.heatmapMetric = 'active';
     this.snapshotTimes = new Map();
     this.suppressedPaths = new Set();
     this.lastBodyByPath = new Map();
@@ -1849,6 +2120,7 @@ export default class InkTracePlugin extends Plugin {
     this.completionWrites = new WeakSet();
     this.saveTimer = null;
     this.viewRefreshTimer = null;
+    this.dataWriteQueue = Promise.resolve();
     this.frontmatterWriteQueue = Promise.resolve();
     if (Platform.isDesktop) {
       this.statusItem = this.addStatusBarItem();
@@ -1861,11 +2133,31 @@ export default class InkTracePlugin extends Plugin {
       });
       this.statusProgressFill = this.statusProgress.createSpan({ cls: 'inktrace-status-progress-fill' });
       this.statusText = this.statusItem.createSpan();
+      const finishActive = () => {
+        const file = this.app.workspace.getActiveFile();
+        if (isMarkdownFile(file) && this.openSessions.has(file.path)) void this.finishWriting(file.path);
+      };
+      this.statusItem.addEventListener('click', finishActive);
+      this.statusItem.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          finishActive();
+        }
+      });
     }
     this.registerInterval(window.setInterval(() => this.updateCountdowns(), 1000));
 
     this.registerView(VIEW_TYPE_INKTRACE, (leaf) => new InkTraceView(leaf, this));
     this.addRibbonIcon('clock-3', '打开 InkTrace 时间线', () => this.activateView());
+    this.addCommand({
+      id: 'finish-writing',
+      name: '结束所有当前写作区段',
+      checkCallback: (checking) => {
+        if (!this.openSessions.size) return false;
+        if (!checking) void this.finishWriting();
+        return true;
+      }
+    });
     this.addCommand({
       id: 'open-timeline',
       name: '打开 InkTrace 时间线',
@@ -2022,11 +2314,13 @@ export default class InkTracePlugin extends Plugin {
   }
 
   async persistData() {
-    await this.saveData({
+    const write = this.dataWriteQueue.then(() => this.saveData({
       version: 1,
       settings: this.settings,
       sessions: this.data.sessions
-    });
+    }));
+    this.dataWriteQueue = write.catch(() => {});
+    await write;
   }
 
   async saveSettings() {
@@ -2270,6 +2564,7 @@ export default class InkTracePlugin extends Plugin {
   async updateNoteProperties(file: TFile, { updateSummary = false, markComplete = false, moveTags = false, mapping }: PropertyWriteOptions = {}) {
     const path = file.path;
     if (this.isExcluded(path)) throw new Error('此笔记已被排除。');
+    if (updateSummary) await this.saveOpenNotes(new Set([path]));
     const stat = await this.app.vault.adapter.stat(path);
     if (!stat || stat.type !== 'file') throw new Error('无法读取文件的创建与修改时间。');
     const sessions = this.data.sessions.filter((session) => session.filePath === path);
@@ -2428,10 +2723,12 @@ export default class InkTracePlugin extends Plugin {
   }
 
   async openTimelineTab(source: InkTraceTimeline) {
+    const view = source.captureView();
     const workspace = this.app.workspace;
     const leaf = workspace.getLeaf('tab');
     await leaf.setViewState({ type: VIEW_TYPE_INKTRACE, active: true });
     await workspace.revealLeaf(leaf);
+    if (leaf.view instanceof InkTraceView) leaf.view.timeline?.restoreView(view);
     if (this.timelineModal?.timeline === source) this.timelineModal?.close();
   }
 
@@ -2502,6 +2799,9 @@ export default class InkTracePlugin extends Plugin {
     const session = this.openSessions.get(file.path);
     const remaining = session ? this.getRemainingTime(session) : 0;
     statusItem.toggleClass('is-writing', remaining > 0);
+    statusItem.tabIndex = remaining > 0 ? 0 : -1;
+    if (remaining > 0) statusItem.setAttribute('role', 'button');
+    else statusItem.removeAttribute('role');
     const progress = this.settings.statusCountdownStyle === 'progress';
     statusProgress.hidden = !progress;
     statusIcon.hidden = progress;
@@ -2511,7 +2811,7 @@ export default class InkTracePlugin extends Plugin {
     statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
     const description = remaining > 0 ? `写作 · ${formatCountdown(remaining)} 后暂停` : '写作已暂停';
     statusText.textContent = progress ? formatCountdown(remaining) : description;
-    statusItem.title = `${file.basename} · ${description}`;
+    statusItem.title = `${file.basename} · ${description}${remaining > 0 ? ' · 点击结束本次写作' : ''}`;
   }
 
   updateCountdowns() {
@@ -2604,7 +2904,7 @@ export default class InkTracePlugin extends Plugin {
     }, timeout));
   }
 
-  finalizeSession(filePath: string, end = new Date(), duringUnload = false) {
+  finalizeSession(filePath: string, end = new Date(), skipSummary = false) {
     const session = this.openSessions.get(filePath);
     if (!session) return;
     session.end = end.toISOString();
@@ -2613,8 +2913,42 @@ export default class InkTracePlugin extends Plugin {
       window.clearTimeout(this.timers.get(filePath));
       this.timers.delete(filePath);
     }
-    if (!duringUnload && this.settings.writeFrontmatter && !this.isExcluded(filePath)) {
+    if (!skipSummary && this.settings.writeFrontmatter && !this.isExcluded(filePath)) {
       this.queueFrontmatterSummary(filePath);
+    }
+  }
+
+  async finishWriting(filePath?: string) {
+    const sessions = [...this.openSessions.values()].filter((session) => filePath === undefined || session.filePath === filePath);
+    if (!sessions.length) return;
+    const paths = new Set(sessions.map((session) => session.filePath));
+    for (const session of sessions) this.finalizeSession(session.filePath, new Date(session.lastActivityAt), true);
+    this.refreshViews();
+    try {
+      await this.persistData();
+    } catch (error) {
+      this.scheduleSave();
+      console.error('InkTrace: 写作区段保存失败', error);
+      new Notice('InkTrace 写作记录保存失败，将重新尝试');
+      return;
+    }
+    try {
+      // Flush pending editor changes before writing YAML into the note.
+      await this.saveOpenNotes(paths);
+      if (this.settings.writeFrontmatter) {
+        for (const path of paths) await this.writeFrontmatterSummary(path);
+      }
+      new Notice(`已结束 ${sessions.length} 个写作区段`);
+    } catch (error) {
+      console.error('InkTrace: 结束写作后保存笔记失败', error);
+      new Notice('InkTrace 写作记录已保存，但笔记或属性写入失败');
+    }
+  }
+
+  async saveOpenNotes(paths: Set<string>) {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file && paths.has(view.file.path)) await view.save();
     }
   }
 
@@ -2917,6 +3251,16 @@ export default class InkTracePlugin extends Plugin {
 
   refreshOverviewViews() {
     for (const view of this.timelineViews) if (!view.notePath) view.render();
+  }
+
+  setSharedHeatmapState(state: { period?: string; metric?: string; day?: string }) {
+    if (state.period !== undefined) {
+      this.heatmapPeriod = state.period;
+    }
+    if (state.metric !== undefined) this.heatmapMetric = state.metric;
+    if (state.day !== undefined) this.heatmapSelectedDay = state.day;
+    this.refreshOverviewViews();
+    void this.saveSettings();
   }
 
   refreshHeatmap() {

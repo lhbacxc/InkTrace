@@ -790,6 +790,9 @@
 .inktrace-timeline-heading .inktrace-toolbar { margin: 0; font-size: var(--font-ui-small); }
 .inktrace-gantt-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
 .inktrace-gantt-date-range { display: none; }
+.inktrace-gantt-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.inktrace-gantt-controls button { height: 26px; padding: 0 8px; font-size: var(--font-ui-smaller); }
+.inktrace-zoom-label { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
 
 .inktrace-toolbar {
   gap: 8px;
@@ -865,6 +868,8 @@
   gap: 12px;
   margin-bottom: 6px;
 }
+.inktrace-live-finish { flex: 0 0 auto; font-size: var(--font-ui-smaller); }
+.inktrace-status.is-writing { cursor: pointer; }
 
 .inktrace-progress-track {
   height: 7px;
@@ -955,8 +960,40 @@
 }
 
 .inktrace-gantt-scroll {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: min(600px, 68vh);
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-muted) 27%, var(--background-primary)) transparent;
+  overflow-anchor: none;
   padding-bottom: 6px;
+}
+.inktrace-gantt-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.inktrace-gantt-scroll::-webkit-scrollbar-track { background: transparent; }
+.inktrace-gantt-scroll::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  background-color: color-mix(in srgb, var(--text-muted) 24%, transparent);
+}
+.inktrace-gantt-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-muted) 40%, transparent);
+}
+.inktrace-gantt-empty-viewport {
+  position: absolute;
+  z-index: 4;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 8px 12px;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--background-primary) 92%, transparent);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--shadow) 18%, transparent);
+  font-size: var(--font-ui-smaller);
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 .inktrace-gantt-legend {
@@ -1004,9 +1041,10 @@
   height: 11px;
   flex: 0 0 auto;
   border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--inktrace-session-color) 65%, var(--background-primary));
   background: linear-gradient(to right,
-    color-mix(in srgb, var(--inktrace-session-color) 45%, var(--background-primary)) 50%,
-    color-mix(in srgb, var(--inktrace-session-color) 78%, var(--background-primary)) 50%);
+    color-mix(in srgb, var(--inktrace-session-color) 18%, var(--background-primary)) 50%,
+    color-mix(in srgb, var(--inktrace-session-color) 34%, var(--background-primary)) 50%);
 }
 
 .inktrace-gantt-legend-name {
@@ -1023,6 +1061,7 @@
 }
 
 .inktrace-gantt {
+  --inktrace-gantt-midnight: var(--interactive-accent);
   min-width: 120px;
   box-sizing: content-box;
   margin-inline: 52px;
@@ -1030,11 +1069,17 @@
 
 .inktrace-gantt-axis,
 .inktrace-gantt-plot {
+  --inktrace-gantt-lane-height: 44px;
   position: relative;
 }
 
 .inktrace-gantt-axis {
-  height: 26px;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--background-primary);
+  height: 32px;
+  font-variant-numeric: tabular-nums;
 }
 
 .inktrace-gantt-axis span {
@@ -1049,34 +1094,55 @@
   container-type: inline-size;
   overflow: visible;
   border-block: 1px solid var(--background-modifier-border);
-  background-image: repeating-linear-gradient(to bottom, var(--background-secondary) 0 27px, var(--background-modifier-border) 27px 28px, transparent 28px 55px, var(--background-modifier-border) 55px 56px);
+  background-image: repeating-linear-gradient(to bottom,
+    color-mix(in srgb, var(--background-secondary) 35%, var(--background-primary)) 0 calc(var(--inktrace-gantt-lane-height) - 1px),
+    color-mix(in srgb, var(--background-modifier-border) 32%, var(--background-primary)) calc(var(--inktrace-gantt-lane-height) - 1px) var(--inktrace-gantt-lane-height),
+    transparent var(--inktrace-gantt-lane-height) calc(var(--inktrace-gantt-lane-height) * 2 - 1px),
+    color-mix(in srgb, var(--background-modifier-border) 32%, var(--background-primary)) calc(var(--inktrace-gantt-lane-height) * 2 - 1px) calc(var(--inktrace-gantt-lane-height) * 2));
 }
 
 .inktrace-gantt-gridline {
   position: absolute;
   inset-block: 0;
-  border-inline-start: 1px solid var(--background-modifier-border);
+  border-inline-start: 1px solid color-mix(in srgb, var(--background-modifier-border) 32%, var(--background-primary));
   pointer-events: none;
 }
+.inktrace-gantt-gridline.is-major {
+  z-index: 3;
+  border-inline-start-width: 2px;
+  border-inline-start-color: var(--inktrace-gantt-midnight);
+  box-shadow: 2px 0 color-mix(in srgb, var(--inktrace-gantt-midnight) 14%, transparent);
+}
+.inktrace-gantt-axis span.is-major { color: var(--inktrace-gantt-midnight); font-weight: var(--font-semibold); }
 
 .inktrace-gantt-grid {
   position: absolute;
   inset: 0;
   pointer-events: none;
 }
+.inktrace-gantt-grid.has-daily-lines {
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--inktrace-gantt-midnight) 40%, transparent) 1px, transparent 1px);
+  background-size: var(--inktrace-gantt-day-width) 100%;
+}
 
 .inktrace-gantt-entry {
   position: absolute;
   display: flex;
   align-items: center;
-  height: 18px;
+  height: 34px;
   box-sizing: border-box;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--inktrace-session-color) 45%, var(--background-primary));
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--inktrace-session-color) 65%, var(--background-primary));
+  border-inline-start: 3px solid var(--inktrace-session-color);
+  background: color-mix(in srgb, var(--inktrace-session-color) 18%, var(--background-primary));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .inktrace-gantt.is-zooming .inktrace-gantt-entry { transition: top 140ms ease-out; }
 }
 
 .inktrace-gantt-entry.has-snapshot {
-  background: color-mix(in srgb, var(--inktrace-session-color) 78%, var(--background-primary));
+  background: color-mix(in srgb, var(--inktrace-session-color) 34%, var(--background-primary));
 }
 
 .inktrace-gantt-entry:hover,
@@ -1147,12 +1213,25 @@
 .inktrace-gantt-entry .inktrace-gantt-note {
   flex: 1;
   min-width: 0;
-  display: block;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  height: 100%;
   text-align: start;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.inktrace-gantt-note-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--font-medium); }
+.inktrace-gantt-note-time { display: none; max-width: 100%; overflow: hidden; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.inktrace-gantt-entry.has-time-label .inktrace-gantt-note-time { display: block; }
+.inktrace-gantt-entry.is-compact {
+  border: 0;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--inktrace-session-color) 65%, var(--background-primary));
+  background: color-mix(in srgb, var(--inktrace-session-color) 45%, var(--background-primary));
+}
+.inktrace-gantt-entry.is-compact.has-snapshot { background: color-mix(in srgb, var(--inktrace-session-color) 65%, var(--background-primary)); }
 
 .inktrace-gantt-snapshot svg {
   width: 13px;
@@ -1170,6 +1249,24 @@
   height: 100%;
   padding: 0;
 }
+
+.inktrace-gantt-entry.is-compact.has-annotation .inktrace-gantt-note {
+  display: flex;
+  position: absolute;
+  left: calc(100% + 3px);
+  width: var(--inktrace-gantt-annotation-width, 106px);
+  height: 100%;
+  padding: 0 5px;
+  color: var(--text-normal);
+  background: color-mix(in srgb, var(--inktrace-session-color) 7%, var(--background-primary));
+  border: 1px solid color-mix(in srgb, var(--inktrace-session-color) 35%, var(--background-primary));
+  border-radius: 4px;
+}
+.inktrace-gantt-entry.is-compact.has-annotation.annotation-before .inktrace-gantt-note {
+  left: auto;
+  right: calc(100% + 3px);
+}
+.inktrace-gantt-entry.is-compact.has-annotation .inktrace-gantt-note-time { display: block; }
 
 .inktrace-snapshot-controls {
   display: flex;
@@ -1713,15 +1810,11 @@
 
 [data-inktrace-theme]:not([data-inktrace-theme="system"]) .inktrace-gantt-entry {
   border-radius: var(--inktrace-cell-radius);
-  --inktrace-bar-color: color-mix(in srgb, var(--inktrace-session-color) 45%, var(--background-primary));
+  --inktrace-bar-color: color-mix(in srgb, var(--inktrace-session-color) 18%, var(--background-primary));
 }
 
 [data-inktrace-theme]:not([data-inktrace-theme="system"]) .inktrace-gantt-entry.has-snapshot {
-  --inktrace-bar-color: color-mix(in srgb, var(--inktrace-session-color) 78%, var(--background-primary));
-}
-
-:is([data-inktrace-theme="amber"], [data-inktrace-theme="deepsea"], [data-inktrace-theme="twilight"]) .inktrace-gantt-entry.has-snapshot button {
-  color: #10141b;
+  --inktrace-bar-color: color-mix(in srgb, var(--inktrace-session-color) 34%, var(--background-primary));
 }
 
 @supports (color: contrast-color(red)) {
