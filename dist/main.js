@@ -656,7 +656,6 @@ var InkTraceTimeline = class {
     this.plugin = plugin;
     this.openFile = openFile;
     this.showTitle = showTitle;
-    this.ganttScrolls = /* @__PURE__ */ new Map();
     this.ganttViewports = /* @__PURE__ */ new Map();
     this.heatmapScrolls = /* @__PURE__ */ new Map();
     this.overviewScroll = 0;
@@ -694,7 +693,6 @@ var InkTraceTimeline = class {
     this.heatmapMetric = view.heatmapMetric;
     this.heatmapSelectedDay = view.heatmapSelectedDay;
     this.heatmapScrolls = view.heatmapScrolls;
-    this.ganttScrolls.clear();
     this.ganttViewports = view.ganttViewports;
     this.overviewScroll = 0;
     this.render(true);
@@ -736,7 +734,6 @@ var InkTraceTimeline = class {
     const samePage = this.renderedNotePath === this.notePath;
     if (!copyingView && !this.renderedNotePath && this.host.firstElementChild) {
       this.overviewScroll = previousScroll;
-      const gantt = this.host.querySelector(".inktrace-gantt-scroll");
       const heatmap = this.host.querySelector(".inktrace-heatmap-scroll");
       const rememberScroll = (scroll, positions, key) => {
         if (!scroll?.clientWidth || key === void 0) return;
@@ -745,10 +742,8 @@ var InkTraceTimeline = class {
         if (max <= 1) positions.delete(key);
         else positions.set(key, scroll.scrollLeft >= max - 2 ? "end" : scroll.scrollLeft);
       };
-      rememberScroll(gantt, this.ganttScrolls, this.renderedDays);
       rememberScroll(heatmap, this.heatmapScrolls, this.renderedHeatmapScrollKey);
     }
-    const scrollPosition = this.ganttScrolls.get(days);
     this.renderedDays = days;
     this.renderedNotePath = this.notePath;
     const revision = this.revision = (this.revision || 0) + 1;
@@ -823,7 +818,7 @@ var InkTraceTimeline = class {
       this.host.scrollTop = this.overviewScroll;
       return;
     }
-    this.renderGantt(timeline, sessions, revision, scrollPosition);
+    this.renderGantt(timeline, sessions, revision);
     this.host.scrollTop = this.overviewScroll;
   }
   renderVaultSummary(container) {
@@ -1227,7 +1222,7 @@ var InkTraceTimeline = class {
     this.restoreHeatmapScroll(layout, scrollPosition);
     return layout;
   }
-  renderGantt(container, sessions, revision, scrollPosition) {
+  renderGantt(container, sessions, revision) {
     const rangeEnd = Date.now();
     const days = this.plugin.settings.timelineDays;
     const span = days * DAY_MS;
@@ -1261,37 +1256,33 @@ var InkTraceTimeline = class {
     const offset = BEIJING_OFFSET_MS;
     const markers = /* @__PURE__ */ new Map();
     const entries = [];
-    const minimumBarWidth = 5;
-    const laneHeight = 44;
+    const laneHeight = 54;
     plot.style.setProperty("--inktrace-gantt-lane-height", `${laneHeight}px`);
     const hideHover = () => this.hideGanttHover();
-    const ordered = [...sessions].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
-    const segments = ordered.flatMap((session) => {
+    const ordered = [...sessions].sort((a, b) => (Date.parse(a.start) || 0) - (Date.parse(b.start) || 0));
+    for (const session of ordered) {
       const last = Date.parse(session.lastActivityAt || session.start);
       const start = Math.max(rangeStart, Date.parse(session.start));
       const end = Math.min(last, rangeEnd);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return [];
-      const parts = [];
-      const firstDay = Math.floor((start + offset) / DAY_MS) * DAY_MS - offset;
-      for (let day = firstDay; day < end || day === firstDay; day += DAY_MS) {
-        parts.push({ session, start: Math.max(start, day), end: Math.min(end, day + DAY_MS), day });
-      }
-      return parts;
-    });
-    for (const { session, start, end, day } of segments.sort((a, b) => a.start - b.start)) {
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) continue;
+      const day = Math.floor((start + offset) / DAY_MS) * DAY_MS - offset;
+      const firstMidnight = day + DAY_MS;
+      const crossesMidnight = end > firstMidnight;
+      const lastMidnight = Math.ceil((end + offset) / DAY_MS) * DAY_MS - offset;
+      const endDayBoundary = Math.max(firstMidnight, lastMidnight);
       const left = (start - rangeStart) / span * 100;
       const width = (end - start) / span * 100;
-      const dayLeft = Math.max(0, (day - rangeStart) / span * 100);
-      const dayRight = Math.min(100, (day + DAY_MS - rangeStart) / span * 100);
+      const dayRight = Math.min(100, (endDayBoundary - rangeStart) / span * 100);
       const entry = plot.createDiv({ cls: "inktrace-gantt-entry" });
+      entry.toggleClass("is-cross-day", crossesMidnight);
       const name = noteName(session.filePath);
       const startDate = formatDateTime(start);
       const endDate = formatDateTime(end);
-      const endTime = end === day + DAY_MS ? "24:00" : endDate.slice(11, 16);
+      const endTime = end === firstMidnight ? "24:00" : endDate.slice(11, 16);
       const time = startDate.slice(0, 16) === endDate.slice(0, 16) ? startDate.slice(11, 16) : `${startDate.slice(11, 16)} \u2013 ${endTime}`;
-      entries.push({ entry, left, width, dayLeft, dayRight, annotationWidth: 0, name, time });
-      entry.style.left = `${left}%`;
+      entries.push({ entry, left, width, dayRight, visualEnd: 0, minimumLabelWidth: 0, fullLabelWidth: 0, preferredLabelWidth: 0, name, time });
       this.setSessionColor(entry, session.filePath);
+      entry.createSpan({ cls: "inktrace-gantt-duration", attr: { "aria-hidden": "true" } });
       const note = entry.createEl("button", { cls: "inktrace-gantt-note" });
       note.createSpan({ cls: "inktrace-gantt-note-name", text: name });
       note.createSpan({ cls: "inktrace-gantt-note-time", text: time });
@@ -1345,25 +1336,52 @@ var InkTraceTimeline = class {
       const nameStyle = getComputedStyle(entries[0].entry.querySelector(".inktrace-gantt-note-name"));
       const timeStyle = getComputedStyle(entries[0].entry.querySelector(".inktrace-gantt-note-time"));
       const measure = (value, style) => {
-        if (!context) return 106;
+        if (!context) return 70;
         context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
         return context.measureText(value).width;
       };
       for (const item of entries) {
-        item.annotationWidth = Math.max(48, Math.min(144, Math.ceil(Math.max(measure(item.name, nameStyle), measure(item.time, timeStyle)) + 12)));
+        const timeWidth = Math.ceil(measure(item.time, timeStyle));
+        const controlsWidth = 42;
+        item.minimumLabelWidth = timeWidth + 28;
+        item.fullLabelWidth = timeWidth + controlsWidth;
+        item.preferredLabelWidth = Math.max(item.fullLabelWidth, Math.min(156, Math.ceil(measure(item.name, nameStyle) + controlsWidth)));
       }
     }
     this.renderGanttLegend(legend, plot, markers);
     const viewport = this.ganttViewports.get(days);
     const stored = viewport ?? this.plugin.settings.ganttZoom?.[days];
     const defaultDays = { 1: 0.25, 7: 0.5, 30: 1, 90: 3, 365: 7 }[days] || 1;
-    const recentEnds = ordered.map((session) => Date.parse(session.lastActivityAt || session.start)).sort((a, b) => b - a);
+    const recentEnds = sessions.map((session) => Date.parse(session.lastActivityAt || session.start)).sort((a, b) => b - a);
     const recentSpread = recentEnds.length >= 3 ? (recentEnds[0] - recentEnds[2]) / 864e5 / 0.7 : 0;
-    const defaultZoom = days / Math.min(days, Math.max(defaultDays, recentSpread));
-    const latest = ordered.reduce((latest2, session) => Math.max(latest2, Math.min(rangeEnd, Date.parse(session.lastActivityAt || session.start))), rangeStart);
-    const defaultPosition = () => plotOffset() + (latest - rangeStart) / span * plot.clientWidth - scroll.clientWidth * 0.75;
-    let zoom = Math.max(1, Math.min(1024, Number(stored?.scale) || defaultZoom));
+    const recentZoom = days / Math.min(days, Math.max(defaultDays, recentSpread));
+    const latest = entries.reduce(
+      (latest2, item) => !latest2 || item.left + item.width >= latest2.left + latest2.width ? item : latest2,
+      void 0
+    );
+    const baseWidth = () => {
+      const style = getComputedStyle(chart);
+      return Math.max(120, scroll.clientWidth - parseFloat(style.marginLeft) - parseFloat(style.marginRight));
+    };
+    const clampZoom = (scale) => Math.max(1, Math.min(1024, scale));
+    const defaultZoom = () => latest ? clampZoom(Math.max(recentZoom, 420 * days / baseWidth())) : 1;
+    let automatic = viewport?.automatic ?? !stored;
+    let zoom = automatic ? defaultZoom() : clampZoom(Number(stored?.scale) || defaultZoom());
     const plotOffset = () => plot.getBoundingClientRect().left - scroll.getBoundingClientRect().left + scroll.scrollLeft;
+    const defaultPosition = () => {
+      if (!latest) return scroll.scrollWidth;
+      const end = (latest.left + latest.width) / 100 * plot.clientWidth;
+      const rightPadding = Math.min(scroll.clientWidth - 20, Math.max(scroll.clientWidth / 4, latest.visualEnd - end + 12));
+      return plotOffset() + end - scroll.clientWidth + rightPadding;
+    };
+    const revealLatestLane = () => {
+      if (latest) scroll.scrollTop = Math.max(0, plot.offsetTop + latest.entry.offsetTop + latest.entry.offsetHeight + 8 - scroll.clientHeight);
+    };
+    let lastScrollLeft = 0;
+    const setScrollLeft = (left) => {
+      scroll.scrollLeft = left;
+      lastScrollLeft = scroll.scrollLeft;
+    };
     const ticks = /* @__PURE__ */ new Map();
     let tickDisplay = "";
     const renderTicks = () => {
@@ -1447,43 +1465,31 @@ var InkTraceTimeline = class {
       }
     };
     const layout = () => {
-      const style = getComputedStyle(chart);
-      const margins = parseFloat(style.marginLeft) + parseFloat(style.marginRight);
-      const baseWidth = Math.max(120, scroll.clientWidth - margins);
-      chart.style.width = `${Math.floor(baseWidth * zoom)}px`;
+      chart.style.width = `${Math.floor(baseWidth() * zoom)}px`;
       layoutLanes();
     };
     const layoutLanes = () => {
       const laneEnds = [];
       const plotWidth = plot.clientWidth;
-      const positions = entries.map(({ entry, left, width, dayLeft, dayRight, annotationWidth: labelWidth }) => {
+      for (const item of entries) {
+        const { entry, left, width, dayRight, minimumLabelWidth, fullLabelWidth, preferredLabelWidth } = item;
         const start = left / 100 * plotWidth;
-        const dayStart = dayLeft / 100 * plotWidth;
-        const dayEnd = dayRight / 100 * plotWidth;
-        const barWidth = Math.min(Math.max(minimumBarWidth, width / 100 * plotWidth), dayEnd - dayStart);
-        const barStart = Math.min(start, dayEnd - barWidth);
-        const compact = barWidth < 72;
-        const before = barStart - dayStart;
-        const after = dayEnd - barStart - barWidth;
-        const annotationBefore = after < labelWidth + 3 && before > after;
-        const available = annotationBefore ? before : after;
-        const annotationWidth = compact && zoom > 1 && available >= 51 ? Math.min(available, labelWidth + 3) : 0;
-        const visualStart = annotationBefore ? barStart - annotationWidth : barStart;
-        const visualEnd = barStart + barWidth + (annotationBefore ? 0 : annotationWidth);
-        entry.style.left = `${barStart}px`;
-        entry.style.width = `${barWidth}px`;
-        entry.style.setProperty("--inktrace-gantt-annotation-width", `${Math.max(0, annotationWidth - 3)}px`);
-        entry.toggleClass("is-compact", compact);
-        entry.toggleClass("has-annotation", annotationWidth > 0);
-        entry.toggleClass("annotation-before", annotationBefore);
-        entry.toggleClass("has-time-label", barWidth >= 122);
-        return { entry, visualStart, visualEnd };
-      });
-      positions.sort((a, b) => a.visualStart - b.visualStart);
-      for (const { entry, visualStart, visualEnd } of positions) {
-        let lane = laneEnds.findIndex((right) => right <= visualStart);
+        const available = Math.max(0, dayRight / 100 * plotWidth - start);
+        const durationWidth = Math.min(width / 100 * plotWidth, available);
+        const showLabel = available >= minimumLabelWidth && (zoom > 1 || durationWidth >= minimumLabelWidth);
+        const cardWidth = Math.min(available, Math.max(5, durationWidth, showLabel ? preferredLabelWidth : 0));
+        item.visualEnd = start + cardWidth;
+        entry.style.left = `${start}px`;
+        entry.style.width = `${cardWidth}px`;
+        const showStartMarker = durationWidth < 1;
+        const strokeWidth = showStartMarker ? Math.min(1, available) : durationWidth;
+        entry.style.setProperty("--inktrace-gantt-duration-width", `${strokeWidth}px`);
+        entry.toggleClass("has-start-marker", showStartMarker);
+        entry.toggleClass("is-compact", !showLabel);
+        entry.toggleClass("is-condensed", showLabel && cardWidth < fullLabelWidth);
+        let lane = laneEnds.findIndex((right) => right <= start);
         if (lane < 0) lane = laneEnds.length;
-        laneEnds[lane] = visualEnd + 5;
+        laneEnds[lane] = item.visualEnd + 5;
         entry.style.top = `${lane * laneHeight + 5}px`;
       }
       plot.style.height = `${Math.max(4, laneEnds.length) * laneHeight + 4}px`;
@@ -1493,10 +1499,9 @@ var InkTraceTimeline = class {
       if (!plotWidth || !scroll.clientWidth) return;
       const leftEdge = scroll.scrollLeft - plotOffset();
       const rightEdge = leftEdge + scroll.clientWidth;
-      const visible = entries.some(({ left, width }) => {
+      const visible = entries.some(({ left, visualEnd }) => {
         const start = left / 100 * plotWidth;
-        const end = start + width / 100 * plotWidth;
-        return end >= leftEdge && start <= rightEdge;
+        return visualEnd >= leftEdge && start <= rightEdge;
       });
       emptyViewport.hidden = visible || !entries.length;
       if (!emptyViewport.hidden) {
@@ -1515,14 +1520,16 @@ var InkTraceTimeline = class {
     updateZoomLabel();
     const place = () => {
       const center = stored?.center;
-      scroll.scrollLeft = typeof scrollPosition === "number" ? scrollPosition : scrollPosition === "end" || zoom === 1 ? scroll.scrollWidth : center === void 0 || !Number.isFinite(center) ? defaultPosition() : plotOffset() + center * plot.clientWidth - scroll.clientWidth / 2;
-      scroll.scrollTop = viewport?.top ?? 0;
+      setScrollLeft(automatic ? defaultPosition() : zoom === 1 || center === void 0 || !Number.isFinite(center) ? scroll.scrollWidth : plotOffset() + center * plot.clientWidth - scroll.clientWidth / 2);
+      if (viewport) scroll.scrollTop = viewport.top;
+      else if (automatic) revealLatestLane();
     };
     place();
     this.readGanttViewport = () => plot.clientWidth && scroll.clientWidth ? {
       scale: zoom,
       center: Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth)),
-      top: scroll.scrollTop
+      top: scroll.scrollTop,
+      automatic
     } : void 0;
     let previousWidth = scroll.clientWidth;
     let previousMax = scroll.scrollWidth - previousWidth;
@@ -1533,6 +1540,14 @@ var InkTraceTimeline = class {
     let targetZoom = zoom;
     const persistPosition = () => {
       if (!plot.clientWidth) return;
+      if (automatic) {
+        if (!this.plugin.settings.ganttZoom?.[days]) return;
+        const zooms = { ...this.plugin.settings.ganttZoom };
+        delete zooms[days];
+        this.plugin.settings.ganttZoom = zooms;
+        this.plugin.scheduleSave();
+        return;
+      }
       const center = Math.max(0, Math.min(1, (scroll.scrollLeft + scroll.clientWidth / 2 - plotOffset()) / plot.clientWidth));
       this.plugin.settings.ganttZoom = { ...this.plugin.settings.ganttZoom, [days]: { scale: zoom, center } };
       this.plugin.scheduleSave();
@@ -1568,7 +1583,11 @@ var InkTraceTimeline = class {
           updateViewportEmpty();
         });
       }
-      if (!animationFrame) queuePositionSave();
+      if (!animationFrame && scroll.clientWidth === previousWidth && scroll.scrollLeft !== lastScrollLeft) {
+        lastScrollLeft = scroll.scrollLeft;
+        automatic = false;
+        queuePositionSave();
+      }
     }, { passive: true });
     this.ganttResize = new ResizeObserver(() => {
       const width = scroll.clientWidth;
@@ -1577,27 +1596,31 @@ var InkTraceTimeline = class {
       hideHover();
       const atEnd = scroll.scrollLeft >= previousMax - 2;
       const center = (scroll.scrollLeft + previousWidth / 2 - plotOffset()) / plot.clientWidth;
+      if (automatic) targetZoom = zoom = defaultZoom();
       layout();
-      if (!previousWidth) place();
-      else if (atEnd) scroll.scrollLeft = scroll.scrollWidth;
-      else if (Number.isFinite(center)) scroll.scrollLeft = plotOffset() + center * plot.clientWidth - width / 2;
+      if (automatic) {
+        setScrollLeft(defaultPosition());
+        revealLatestLane();
+      } else if (!previousWidth) place();
+      else if (atEnd) setScrollLeft(scroll.scrollWidth);
+      else if (Number.isFinite(center)) setScrollLeft(plotOffset() + center * plot.clientWidth - width / 2);
       previousWidth = width;
       previousMax = scroll.scrollWidth - previousWidth;
       renderTicks();
       updateViewportEmpty();
+      updateZoomLabel();
     });
     this.ganttResize.observe(scroll);
-    const setZoom = (nextZoom, pointer, reset = false) => {
+    const setZoom = (nextZoom, pointer, mode = "manual") => {
       if (!plot.clientWidth) return;
       frameWindow.cancelAnimationFrame(animationFrame);
       frameWindow.clearTimeout(savePositionTimer);
       savePositionTimer = 0;
       hideHover();
-      targetZoom = Math.max(1, Math.min(1024, nextZoom));
+      automatic = mode === "default";
+      targetZoom = clampZoom(nextZoom);
       const startZoom = zoom;
       const anchor = Math.max(0, Math.min(1, (scroll.scrollLeft + pointer - plotOffset()) / plot.clientWidth));
-      const destination = reset ? targetZoom === 1 ? 1 : (latest - rangeStart) / span : anchor;
-      const destinationPointer = reset ? scroll.clientWidth * (targetZoom === 1 ? 1 : 0.75) : pointer;
       const duration = frameWindow.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 220;
       const started = frameWindow.performance.now();
       chart.addClass("is-zooming");
@@ -1606,9 +1629,9 @@ var InkTraceTimeline = class {
         const eased = 1 - Math.pow(1 - progress, 3);
         zoom = startZoom * Math.pow(targetZoom / startZoom, eased);
         layout();
-        const position = anchor + (destination - anchor) * eased;
-        const screenPosition = pointer + (destinationPointer - pointer) * eased;
-        scroll.scrollLeft = plotOffset() + position * plot.clientWidth - screenPosition;
+        const anchored = plotOffset() + anchor * plot.clientWidth - pointer;
+        const destination = mode === "default" ? defaultPosition() : mode === "fit" ? scroll.scrollWidth - scroll.clientWidth : anchored;
+        setScrollLeft(anchored + (destination - anchored) * eased);
         previousMax = scroll.scrollWidth - scroll.clientWidth;
         renderTicks();
         updateViewportEmpty();
@@ -1619,6 +1642,7 @@ var InkTraceTimeline = class {
         }
         animationFrame = 0;
         chart.removeClass("is-zooming");
+        if (automatic) revealLatestLane();
         persistPosition();
       };
       animationFrame = frameWindow.requestAnimationFrame(animate);
@@ -1627,8 +1651,8 @@ var InkTraceTimeline = class {
       const button = controls.createEl("button", { text, attr: { "aria-label": title, title } });
       button.addEventListener("click", () => setZoom(targetZoom * factor, scroll.clientWidth / 2));
     }
-    controls.createEl("button", { text: "\u9002\u5E94\u8303\u56F4" }).addEventListener("click", () => setZoom(1, scroll.clientWidth / 2, true));
-    controls.createEl("button", { text: "\u9ED8\u8BA4\u89C6\u56FE" }).addEventListener("click", () => setZoom(defaultZoom, scroll.clientWidth / 2, true));
+    controls.createEl("button", { text: "\u9002\u5E94\u8303\u56F4" }).addEventListener("click", () => setZoom(1, scroll.clientWidth / 2, "fit"));
+    controls.createEl("button", { text: "\u9ED8\u8BA4\u89C6\u56FE" }).addEventListener("click", () => setZoom(defaultZoom(), scroll.clientWidth / 2, "default"));
     scroll.addEventListener("wheel", (event) => {
       if (!event.ctrlKey || !event.deltaY) {
         cancelZoom();
@@ -1681,10 +1705,15 @@ var InkTraceTimeline = class {
     const target = anchor.getBoundingClientRect();
     const left = Math.max(8, bounds.left);
     const right = Math.min(document2.documentElement.clientWidth - 8, bounds.right);
-    tooltip.style.maxWidth = `${Math.max(0, right - left)}px`;
-    if (width) tooltip.style.width = `${Math.max(width, target.width)}px`;
+    const available = Math.max(0, right - left);
+    tooltip.style.maxWidth = `${available}px`;
+    if (width) {
+      tooltip.style.width = `${width}px`;
+      tooltip.toggleClass("is-compact", available < 310);
+    }
     render(tooltip);
-    tooltip.style.left = `${Math.max(left, Math.min(right - tooltip.offsetWidth, (target.left + target.right - tooltip.offsetWidth) / 2))}px`;
+    const anchorCenter = (Math.max(left, target.left) + Math.min(right, target.right)) / 2;
+    tooltip.style.left = `${Math.max(left, Math.min(right - tooltip.offsetWidth, anchorCenter - tooltip.offsetWidth / 2))}px`;
     const above = target.top - tooltip.offsetHeight - 8;
     const below = Math.min(target.bottom + 8, document2.documentElement.clientHeight - tooltip.offsetHeight - 8);
     tooltip.style.top = `${above >= 8 ? above : Math.max(8, below)}px`;
