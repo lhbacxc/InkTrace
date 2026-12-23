@@ -79,6 +79,7 @@ const DEFAULT_SETTINGS = {
   statusCountdownStyle: 'progress',
   timelinePlacement: 'sidebar',
   timelineTheme: 'system',
+  heatmapPeriod: 'recent',
   heatmapStyle: 'bars' as keyof typeof HEATMAP_STYLES,
   heatmapFitWidth: true,
   heatmapHatchedTransparency: 60,
@@ -643,11 +644,11 @@ class InkTraceTimeline {
       { name: 'time', label: '写作时长', value: (day) => day.seconds },
       { name: 'sessions', label: '写作区段', value: (day) => day.sessions }
     ];
-    const period = this.plugin.heatmapPeriod || this.heatmapPeriod || 'recent';
+    const period = this.plugin.settings.heatmapPeriod || 'recent';
     const recentPeriods: Partial<Record<string, number>> = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
     const currentMonth = period === 'month';
     this.heatmapPeriod = currentMonth || period === 'all' || recentPeriods[period] || years.includes(Number(period)) ? period : 'recent';
-    this.plugin.heatmapPeriod = this.heatmapPeriod;
+    this.plugin.settings.heatmapPeriod = this.heatmapPeriod;
     const metric = metrics.find((entry) => entry.name === (this.plugin.heatmapMetric || this.heatmapMetric)) || metrics[0];
     this.heatmapMetric = metric.name;
     this.plugin.heatmapMetric = metric.name;
@@ -2101,7 +2102,6 @@ export default class InkTracePlugin extends Plugin {
   declare openSessions: Map<string, WritingSession>;
   declare timers: Map<string, number>;
   declare timelineViews: Set<InkTraceTimeline>;
-  declare heatmapPeriod?: string;
   declare heatmapMetric?: string;
   declare heatmapSelectedDay?: string;
   declare snapshotTimes: Map<string, { expires: number; result: Promise<SnapshotTime[] | null> }>;
@@ -2163,7 +2163,6 @@ export default class InkTracePlugin extends Plugin {
     this.openSessions = new Map();
     this.timers = new Map();
     this.timelineViews = new Set();
-    this.heatmapPeriod = 'recent';
     this.heatmapMetric = 'active';
     this.snapshotTimes = new Map();
     this.suppressedPaths = new Set();
@@ -3333,7 +3332,7 @@ export default class InkTracePlugin extends Plugin {
 
   setSharedHeatmapState(state: { period?: string; metric?: string; day?: string }) {
     if (state.period !== undefined) {
-      this.heatmapPeriod = state.period;
+      this.settings.heatmapPeriod = state.period;
     }
     if (state.metric !== undefined) this.heatmapMetric = state.metric;
     if (state.day !== undefined) this.heatmapSelectedDay = state.day;

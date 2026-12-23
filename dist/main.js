@@ -387,6 +387,7 @@ var DEFAULT_SETTINGS = {
   statusCountdownStyle: "progress",
   timelinePlacement: "sidebar",
   timelineTheme: "system",
+  heatmapPeriod: "recent",
   heatmapStyle: "bars",
   heatmapFitWidth: true,
   heatmapHatchedTransparency: 60,
@@ -868,11 +869,11 @@ var InkTraceTimeline = class {
       { name: "time", label: "\u5199\u4F5C\u65F6\u957F", value: (day) => day.seconds },
       { name: "sessions", label: "\u5199\u4F5C\u533A\u6BB5", value: (day) => day.sessions }
     ];
-    const period = this.plugin.heatmapPeriod || this.heatmapPeriod || "recent";
+    const period = this.plugin.settings.heatmapPeriod || "recent";
     const recentPeriods = { recent: 365, recent180: 180, recent90: 90, recent30: 30 };
     const currentMonth = period === "month";
     this.heatmapPeriod = currentMonth || period === "all" || recentPeriods[period] || years.includes(Number(period)) ? period : "recent";
-    this.plugin.heatmapPeriod = this.heatmapPeriod;
+    this.plugin.settings.heatmapPeriod = this.heatmapPeriod;
     const metric = metrics.find((entry) => entry.name === (this.plugin.heatmapMetric || this.heatmapMetric)) || metrics[0];
     this.heatmapMetric = metric.name;
     this.plugin.heatmapMetric = metric.name;
@@ -2307,7 +2308,6 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
     this.openSessions = /* @__PURE__ */ new Map();
     this.timers = /* @__PURE__ */ new Map();
     this.timelineViews = /* @__PURE__ */ new Set();
-    this.heatmapPeriod = "recent";
     this.heatmapMetric = "active";
     this.snapshotTimes = /* @__PURE__ */ new Map();
     this.suppressedPaths = /* @__PURE__ */ new Set();
@@ -3405,7 +3405,7 @@ var InkTracePlugin = class extends import_obsidian3.Plugin {
   }
   setSharedHeatmapState(state) {
     if (state.period !== void 0) {
-      this.heatmapPeriod = state.period;
+      this.settings.heatmapPeriod = state.period;
     }
     if (state.metric !== void 0) this.heatmapMetric = state.metric;
     if (state.day !== void 0) this.heatmapSelectedDay = state.day;
