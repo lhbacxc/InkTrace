@@ -85,7 +85,6 @@ export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: str
       const front = face('inktrace-bar-front');
       const side = face('inktrace-bar-side');
       const top = face('inktrace-bar-top');
-      const title = cell.createSvg('title');
       const back = 0.16;
       const near = 0.84;
       let ratio = 0;
@@ -130,7 +129,6 @@ export function createHeatmapBars(scroll: HTMLElement, weeks: number, label: str
           ratio = value;
           drawColumn();
         },
-        title
       };
     },
     labelMonth(week: number, label: string) {

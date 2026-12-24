@@ -9,6 +9,8 @@ import {
   normalizePropertyDate, parseStoredDate
 } from './dates';
 import { createHeatmapBars } from './heatmap-bars';
+import { bindTextTooltips, closeWhiteTooltip, dismissWhiteTooltip, openWhiteTooltip, setTooltipText } from './hover-tooltip';
+import { bindNoteTimelinePreview } from './note-timeline-preview';
 import { PropertyInitializationModal } from './property-initialization';
 import type { PropertyMapping } from './property-initialization';
 
@@ -57,6 +59,178 @@ const HEATMAP_STYLES = {
   bars: { label: '实色立体柱状图', icon: 'box' },
   hatched: { label: '斜纹立体柱状图', icon: 'layers' }
 };
+const TIMELINE_STYLES = { gantt: '甘特图', notes: '时间轴' };
+const NOTE_TIMELINE_DATES = { modified: '最后修改时间', created: '创建时间' };
+type TimelineStyle = keyof typeof TIMELINE_STYLES;
+type NoteTimelineDate = keyof typeof NOTE_TIMELINE_DATES;
+type OverviewChange = 'heatmap-style' | 'heatmap-filter' | 'heatmap-day' | 'timeline-style' | 'timeline-filter';
+const SELECTION_SLIDE = { duration: 260, easing: 'cubic-bezier(.24,.75,.34,1.12)' };
+
+function prefersReducedMotion(element: Element) {
+  return Boolean(element.closest('[data-inktrace-reduced-motion]')
+    || element.ownerDocument.defaultView?.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function applyReducedMotion(element: HTMLElement | undefined, reduce: boolean) {
+  if (!element) return;
+  element.toggleAttribute('data-inktrace-reduced-motion', reduce);
+  if (reduce) {
+    for (const animation of element.getAnimations({ subtree: true })) {
+      if (animation.id.startsWith('inktrace-')) animation.cancel();
+    }
+  }
+}
+
+function createTimelineSelect(container: HTMLElement, label: string, cls = '') {
+  const control = container.createSpan({ cls: ['inktrace-select-control', ...(cls ? [cls] : [])] });
+  const select = control.createEl('select', { attr: { 'aria-label': label } });
+  setIcon(control.createSpan({ cls: 'inktrace-select-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+  return select;
+}
+
+function addDropdownIndicator(select: HTMLSelectElement) {
+  if (!CSS.supports('appearance', 'base-select') || !CSS.supports('selector(::picker(select))')) return;
+  const value = select.value;
+  const options = Array.from(select.options);
+  const list = select.createDiv({ cls: 'inktrace-picker-list' });
+  list.append(...options);
+  select.value = value;
+  const indicator = list.createDiv({ cls: 'inktrace-picker-indicator', attr: { 'aria-hidden': 'true' } });
+  let active: HTMLOptionElement | null = null;
+  let movement: Animation | undefined;
+  // The browser keeps ownership of focus, menu placement and option selection.
+  const moveToOption = (event: Event) => {
+    const option = (event.target as Element).closest<HTMLOptionElement>('option:not(:disabled)');
+    if (!option || option === active || !select.matches(':open')) return;
+    const previous = indicator.getBoundingClientRect();
+    const row = option.getBoundingClientRect();
+    movement?.cancel();
+    indicator.style.top = `${row.top - list.getBoundingClientRect().top}px`;
+    indicator.style.height = `${row.height}px`;
+    list.classList.add('is-highlighted');
+    const target = indicator.getBoundingClientRect();
+    if (active && !prefersReducedMotion(select)) {
+      movement = indicator.animate([
+        { translate: `0 ${previous.top - target.top}px`, height: `${previous.height}px` },
+        { translate: '0 0', height: `${target.height}px` }
+      ], SELECTION_SLIDE);
+      movement.id = 'inktrace-picker-slide';
+    }
+    active = option;
+  };
+  list.addEventListener('focusin', moveToOption);
+  list.addEventListener('pointermove', moveToOption);
+  list.addEventListener('focusout', (event) => {
+    if (list.contains(event.relatedTarget as Node | null)) return;
+    movement?.cancel();
+    active = null;
+    list.classList.remove('is-highlighted');
+  });
+}
+
+function animateSwitch(element: HTMLElement | null | undefined) {
+  if (!element || prefersReducedMotion(element)) return;
+  for (const animation of element.getAnimations()) {
+    if (animation.id === 'inktrace-switch') animation.cancel();
+  }
+  const animation = element.animate([
+    { opacity: .62, translate: '0 4px', easing: 'cubic-bezier(.2,.7,.3,1)' },
+    { opacity: 1, translate: '0 -.7px', offset: .78, easing: 'ease-out' },
+    { opacity: 1, translate: '0 0' }
+  ], 230);
+  animation.id = 'inktrace-switch';
+}
+
+function revealTimeline(stage: HTMLElement, content: HTMLElement, previous: HTMLElement, fromRight: boolean) {
+  previous.inert = true;
+  previous.setAttribute('aria-hidden', 'true');
+  for (const node of previous.querySelectorAll('[id]')) node.removeAttribute('id');
+  previous.classList.add('inktrace-timeline-outgoing');
+  stage.prepend(previous);
+  const cover = fromRight ? 'inset(0 0 0 100%)' : 'inset(0 100% 0 0)';
+  const timing = { duration: 390, easing: 'cubic-bezier(.22,.75,.32,1)' };
+  const reveal = content.animate([{ clipPath: cover }, { clipPath: 'inset(0)' }], timing);
+  reveal.id = 'inktrace-timeline-reveal';
+  // Mask both layers at the same edge, even where the incoming chart is transparent.
+  const conceal = previous.animate([{ clipPath: 'inset(0)' }, { clipPath: fromRight ? 'inset(0 100% 0 0)' : 'inset(0 0 0 100%)' }], timing);
+  conceal.id = 'inktrace-timeline-conceal';
+  void reveal.finished.then(() => previous.remove(), () => previous.remove());
+}
+
+function animateHeatmapSequence(content: HTMLElement, host: HTMLElement) {
+  const viewport = host.getBoundingClientRect();
+  const visible = (rect: DOMRect) => rect.bottom > viewport.top && rect.top < viewport.bottom;
+  const plots = content.querySelectorAll<HTMLElement>('.inktrace-heatmap-calendar');
+  const marks: { cell: Element; column: boolean; band: number }[] = [];
+  for (const plot of plots) {
+    if (!visible(plot.getBoundingClientRect())) continue;
+    const scroll = plot.querySelector('.inktrace-heatmap-scroll')!.getBoundingClientRect();
+    for (const cell of plot.querySelectorAll('.inktrace-heatmap-cell:not(.is-empty)')) {
+      const bounds = cell.getBoundingClientRect();
+      if (bounds.right <= scroll.left || bounds.left >= scroll.right || !visible(bounds)) continue;
+      const band = Math.max(0, Math.min(7, Math.floor((bounds.left - scroll.left) / scroll.width * 8)));
+      marks.push({ cell, column: cell.classList.contains('inktrace-heatmap-bar'), band });
+    }
+  }
+  if (!marks.length) return;
+  content.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' }).id = 'inktrace-heatmap-frame';
+  for (const { cell, column, band } of marks) {
+    const frames = column ? [
+      { opacity: 0, scale: '1 .25' },
+      { opacity: 1, scale: '1 1.035', offset: .84 },
+      { opacity: 1, scale: '1 1' }
+    ] : [
+      { opacity: 0, translate: '0 7px', scale: '.96' },
+      { opacity: 1, translate: '0 -.7px', scale: '1', offset: .84 },
+      { opacity: 1, translate: '0 0', scale: '1' }
+    ];
+    cell.animate(frames, { duration: 285, delay: 35 + band * 26, easing: 'cubic-bezier(.22,.75,.32,1)', fill: 'backwards' }).id = 'inktrace-heatmap-mark';
+  }
+}
+
+function addSegmentIndicator(group: HTMLElement) {
+  const index = Array.from(group.querySelectorAll('button')).findIndex((button) => button.getAttribute('aria-pressed') === 'true');
+  if (index < 0) return;
+  const indicator = group.createSpan({ cls: 'inktrace-segment-indicator', attr: { 'aria-hidden': 'true' } });
+  indicator.style.gridColumn = `${index + 1} / span 1`;
+  group.prepend(indicator);
+}
+
+function readSegmentIndicators(host: HTMLElement) {
+  return Array.from(host.querySelectorAll<HTMLElement>('.inktrace-segment-indicator'), (indicator) => {
+    const group = indicator.parentElement!;
+    const bounds = indicator.getBoundingClientRect();
+    return {
+      indicator,
+      label: group.getAttribute('aria-label'),
+      column: indicator.style.gridColumn,
+      left: bounds.left - group.getBoundingClientRect().left,
+      width: bounds.width,
+      sliding: indicator.getAnimations().some((animation) => animation.playState === 'running')
+    };
+  });
+}
+
+function slideSegmentIndicators(host: HTMLElement, previous: ReturnType<typeof readSegmentIndicators>) {
+  for (const next of readSegmentIndicators(host)) {
+    const before = previous.find(({ label }) => label === next.label);
+    if (!before?.width || !next.width || before.indicator === next.indicator) continue;
+    if (before.column === next.column && !before.sliding) continue;
+    next.indicator.animate([
+      { translate: `${before.left - next.left}px 0`, width: `${before.width}px` },
+      { translate: '0 0', width: `${next.width}px` }
+    ], SELECTION_SLIDE).id = 'inktrace-segment-slide';
+  }
+}
+
+function restoreControlFocus(host: HTMLElement, control: HTMLSelectElement | HTMLButtonElement, trustedChange = false) {
+  if (!trustedChange && control.ownerDocument.activeElement !== control) return () => {};
+  const label = control.getAttribute('aria-label');
+  if (!label) return () => {};
+  return () => host.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`)?.focus({ preventScroll: true });
+}
+
+type CachedNoteDates = NoteDates & { signature: string; timestamps: Record<NoteTimelineDate, number | null> };
 const HEATMAP_TRANSPARENCY = [
   { key: 'heatmapHatchedTransparency', label: '斜纹柱面透明度', property: '--inktrace-hatched-transparency' },
   { key: 'heatmapSolidTransparency', label: '实色柱面透明度', property: '--inktrace-solid-transparency' }
@@ -67,6 +241,8 @@ const DEFAULT_SETTINGS = {
   trackingEnabled: true,
   writeFrontmatter: true,
   timelineDays: 90,
+  timelineStyle: 'gantt' as TimelineStyle,
+  noteTimelineDate: 'modified' as NoteTimelineDate,
   excludedFolders: '',
   excludedFiles: '',
   heatmapExcludedFiles: '',
@@ -79,6 +255,7 @@ const DEFAULT_SETTINGS = {
   statusCountdownStyle: 'progress',
   timelinePlacement: 'sidebar',
   timelineTheme: 'system',
+  reduceMotion: false,
   heatmapPeriod: 'recent',
   heatmapStyle: 'bars' as keyof typeof HEATMAP_STYLES,
   heatmapFitWidth: true,
@@ -105,7 +282,6 @@ type HeatmapCalendar = {
   scroll: HTMLDivElement;
   resize?: (width: number) => void;
   updateActivity: (activity: HeatmapActivity, sharedMaximum?: number) => void;
-  hideDetailTooltip: () => void;
 };
 type HeatmapCell = HTMLButtonElement | SVGGElement;
 type BulkInitializationReport = { initialized: number; skipped: number; movedTags: number; failed: { path: string; error: string }[]; remaining: number };
@@ -208,6 +384,7 @@ class InkTracePathPicker extends FuzzySuggestModal<TAbstractFile> {
 
   constructor(app: App, items: TAbstractFile[], onSelect: (path: string) => void) {
     super(app);
+    this.modalEl.addClass('inktrace-path-picker');
     this.items = items;
     this.onSelect = onSelect;
     this.setPlaceholder('搜索仓库中的路径');
@@ -283,6 +460,7 @@ class InkTraceSnapshotModal extends Modal {
     this.showNote = showNote;
     this.modalEl.addClass('inktrace-modal');
     this.modalEl.dataset.inktraceTheme = plugin.settings.timelineTheme;
+    applyReducedMotion(this.modalEl, plugin.settings.reduceMotion);
     this.setTitle(noteName(session.filePath));
   }
 
@@ -303,7 +481,7 @@ class InkTraceSnapshotModal extends Modal {
         return;
       }
       const controls = contentEl.createDiv({ cls: 'inktrace-snapshot-controls' });
-      const select = controls.createEl('select', { attr: { 'aria-label': '快照时间' } });
+      const select = createTimelineSelect(controls, '快照时间');
       const label = controls.createEl('label');
       const showDiff = label.createEl('input', { type: 'checkbox' });
       showDiff.checked = true;
@@ -314,6 +492,7 @@ class InkTraceSnapshotModal extends Modal {
           value: String(index), text: formatDateTime(snapshot.ts) + (snapshot.ts > lastEdit ? ' · 区段后保存' : '')
         });
       }
+      addDropdownIndicator(select);
       const preview = contentEl.createDiv({ cls: 'inktrace-snapshot' });
       const renderPreview = () => {
         const snapshot = snapshots[Number(select.value)];
@@ -327,8 +506,12 @@ class InkTraceSnapshotModal extends Modal {
           preview.textContent = snapshot.data;
         }
       };
-      select.addEventListener('change', renderPreview);
-      showDiff.addEventListener('change', renderPreview);
+      const switchPreview = () => {
+        renderPreview();
+        animateSwitch(preview);
+      };
+      select.addEventListener('change', switchPreview);
+      showDiff.addEventListener('change', switchPreview);
       renderPreview();
     } catch {
       status.textContent = '文件恢复快照当前不可读取。请检查核心插件「文件恢复」是否已启用。';
@@ -382,6 +565,7 @@ class InkTraceModal extends Modal {
     this.containerEl.addClass('inktrace-modal-container');
     this.modalEl.addClass('inktrace-modal');
     this.modalEl.dataset.inktraceTheme = plugin.settings.timelineTheme;
+    applyReducedMotion(this.modalEl, plugin.settings.reduceMotion);
     this.setTitle('InkTrace 时间线');
   }
 
@@ -400,6 +584,7 @@ class InkTraceModal extends Modal {
 }
 
 class InkTraceTimeline {
+  declare textTooltips?: ReturnType<typeof bindTextTooltips>;
   declare host: HTMLElement;
   declare plugin: InkTracePlugin;
   declare openFile: OpenNote;
@@ -410,6 +595,7 @@ class InkTraceTimeline {
   declare overviewScroll: number;
   declare ganttResize?: ResizeObserver;
   declare ganttCleanup?: () => void;
+  declare noteTimelineCleanup?: () => void;
   declare heatmapResize?: ResizeObserver;
   declare ganttHover?: HTMLDivElement | null;
   declare heatmapPanel?: { key: string; section: HTMLDivElement; calendar: HeatmapCalendar } | null;
@@ -439,6 +625,8 @@ class InkTraceTimeline {
   mount() {
     this.plugin.timelineViews.add(this);
     this.applyTheme();
+    applyReducedMotion(this.host, this.plugin.settings.reduceMotion);
+    this.textTooltips = bindTextTooltips(this.host);
     this.render();
   }
 
@@ -480,21 +668,33 @@ class InkTraceTimeline {
     const theme = this.plugin.settings.timelineTheme;
     this.host.dataset.inktraceTheme = theme;
     if (this.ganttHover) this.ganttHover.dataset.inktraceTheme = theme;
+    this.host.querySelectorAll<HTMLElement>('.inktrace-note-preview').forEach((preview) => { preview.dataset.inktraceTheme = theme; });
   }
 
   unmount() {
     this.ganttCleanup?.();
+    this.noteTimelineCleanup?.();
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
-    this.heatmapPanel?.calendar.hideDetailTooltip();
+    this.textTooltips?.dispose();
+    dismissWhiteTooltip(this.host);
     this.heatmapPanel = null;
     this.plugin.timelineViews.delete(this);
     delete this.host.dataset.inktraceTheme;
+    this.host.removeAttribute('data-inktrace-reduced-motion');
     this.host.empty();
   }
 
-  render(copyingView = false) {
+  render(copyingView = false, change?: OverviewChange) {
+    const motion = !copyingView && !prefersReducedMotion(this.host);
+    const previousSegments = motion ? readSegmentIndicators(this.host) : [];
+    const previousTimeline = motion && change === 'timeline-style'
+      ? this.host.querySelector<HTMLElement>('.inktrace-timeline-stage > .inktrace-timeline-content:not(.inktrace-timeline-outgoing)')
+      : null;
+    const previousScroller = previousTimeline?.querySelector('.inktrace-gantt-scroll, .inktrace-note-timeline');
+    const previousLeft = previousScroller?.scrollLeft ?? 0;
+    const previousTop = previousScroller?.scrollTop ?? 0;
     const ganttViewport = this.readGanttViewport?.();
     if (!copyingView && ganttViewport && this.renderedTimelineRange !== undefined) {
       this.ganttViewports.set(this.renderedTimelineRange, ganttViewport);
@@ -502,14 +702,19 @@ class InkTraceTimeline {
     this.readGanttViewport = undefined;
     this.ganttCleanup?.();
     this.ganttCleanup = undefined;
+    this.noteTimelineCleanup?.();
+    this.noteTimelineCleanup = undefined;
     this.ganttResize?.disconnect();
     this.heatmapResize?.disconnect();
     this.hideGanttHover();
-    this.heatmapPanel?.calendar.hideDetailTooltip();
+    this.textTooltips?.hide();
+    dismissWhiteTooltip(this.host);
     if (this.notePath && (this.plugin.isExcluded(this.notePath) || !isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(this.notePath)))) this.notePath = null;
     const range = this.plugin.settings.timelineDays;
+    const rangeChanged = this.renderedTimelineRange !== range;
     const previousScroll = this.host.scrollTop;
     const samePage = this.renderedNotePath === this.notePath;
+    const switchedPage = !copyingView && Boolean(this.host.firstElementChild) && !samePage;
     if (!copyingView && !this.renderedNotePath && this.host.firstElementChild) {
       this.overviewScroll = previousScroll;
       const heatmap = this.host.querySelector('.inktrace-heatmap-scroll');
@@ -530,6 +735,7 @@ class InkTraceTimeline {
     this.host.empty();
     this.host.addClass('inktrace-layout');
     const container = this.host.createDiv({ cls: `inktrace-view${this.notePath ? '' : ' inktrace-overview'}` });
+    if (switchedPage) animateSwitch(container);
 
     const header = container.createDiv({ cls: 'inktrace-header' });
     if (this.showTitle) header.createEl('h2', { text: this.notePath ? 'InkTrace' : '写作总览' });
@@ -555,10 +761,10 @@ class InkTraceTimeline {
       return;
     }
 
-    const tabButton = actions.createEl('button', { attr: { 'aria-label': '在新标签页打开', title: '在新标签页打开' } });
+    const tabButton = actions.createEl('button', { attr: { 'aria-label': '在新标签页打开', 'data-inktrace-tooltip': '在新标签页打开' } });
     setIcon(tabButton, 'external-link');
     tabButton.addEventListener('click', () => this.plugin.openTimelineTab(this));
-    this.renderHeatmap(container);
+    this.renderHeatmap(container, change);
     this.renderVaultSummary(container);
     this.renderLivePanel(container);
     this.renderPendingNotes(container);
@@ -566,20 +772,53 @@ class InkTraceTimeline {
     const timeline = container.createDiv({ cls: 'inktrace-timeline-panel' });
     const timelineHeader = timeline.createDiv({ cls: 'inktrace-timeline-heading' });
     timelineHeader.createEl('h3', { text: '写作时间线' });
+    const { timelineStyle, noteTimelineDate } = this.plugin.settings;
+    const styles = timelineHeader.createDiv({ cls: 'inktrace-segmented-control', attr: { role: 'group', 'aria-label': '写作时间线视图' } });
+    for (const style of Object.keys(TIMELINE_STYLES) as TimelineStyle[]) {
+      const button = styles.createEl('button', {
+        text: TIMELINE_STYLES[style],
+        attr: { type: 'button', 'aria-pressed': String(style === timelineStyle) }
+      });
+      button.addEventListener('click', () => {
+        if (style === this.plugin.settings.timelineStyle) return;
+        this.plugin.settings.timelineStyle = style;
+        const restoreFocus = button.ownerDocument.activeElement === button;
+        this.plugin.refreshOverviewViews('timeline-style');
+        if (restoreFocus) this.host.querySelector<HTMLButtonElement>('.inktrace-timeline-heading [aria-pressed="true"]')?.focus({ preventScroll: true });
+        void this.plugin.saveSettings();
+      });
+    }
+    addSegmentIndicator(styles);
     const toolbar = timelineHeader.createDiv({ cls: 'inktrace-toolbar' });
-    toolbar.createSpan({ text: range === TIMELINE_TODAY ? '显示' : '显示最近' });
-    const control = toolbar.createSpan({ cls: 'inktrace-range-control' });
-    const select = control.createEl('select', { attr: { 'aria-label': '写作时间线范围' } });
-    setIcon(control.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    const rangeGroup = toolbar.createDiv({ cls: 'inktrace-range-group' });
+    rangeGroup.createSpan({ text: range === TIMELINE_TODAY ? '显示' : '显示最近' });
+    const select = createTimelineSelect(rangeGroup, '写作时间线范围', 'inktrace-range-control');
     TIMELINE_RANGES.forEach((value) => {
       const text = value === TIMELINE_TODAY ? '当天' : `${value} 天`;
       select.createEl('option', { text, value: String(value) }).selected = range === value;
     });
-    select.addEventListener('change', async () => {
+    addDropdownIndicator(select);
+    select.addEventListener('change', (event) => {
+      const restoreFocus = restoreControlFocus(this.host, select, event.isTrusted);
       this.plugin.settings.timelineDays = Number(select.value);
-      await this.plugin.saveSettings();
-      this.plugin.refreshViews();
+      this.plugin.refreshOverviewViews('timeline-filter');
+      restoreFocus();
+      void this.plugin.saveSettings();
     });
+    if (timelineStyle === 'notes') {
+      const dateSelect = createTimelineSelect(toolbar, '时间轴日期依据');
+      for (const key of Object.keys(NOTE_TIMELINE_DATES) as NoteTimelineDate[]) {
+        dateSelect.createEl('option', { text: NOTE_TIMELINE_DATES[key], value: key }).selected = noteTimelineDate === key;
+      }
+      addDropdownIndicator(dateSelect);
+      dateSelect.addEventListener('change', (event) => {
+        this.plugin.settings.noteTimelineDate = dateSelect.value as NoteTimelineDate;
+        const restoreFocus = restoreControlFocus(this.host, dateSelect, event.isTrusted);
+        this.plugin.refreshOverviewViews('timeline-filter');
+        restoreFocus();
+        void this.plugin.saveSettings();
+      });
+    }
 
     const now = Date.now();
     this.timelineDayStart = beijingDayStart(now);
@@ -592,17 +831,73 @@ class InkTraceTimeline {
     this.addStat(statGrid, '写作区段', `${stats.sessionCount} 段`);
     this.addStat(statGrid, '活跃日期', `${stats.activeDays} 天`);
 
-    if (!sessions.length) {
-      timeline.createDiv({
+    const stage = timeline.createDiv({ cls: 'inktrace-timeline-stage' });
+    const content = stage.createDiv({ cls: 'inktrace-timeline-content' });
+    if (timelineStyle === 'notes') {
+      this.renderNoteTimeline(content, noteTimelineDate, rangeStart, now);
+    } else if (sessions.length) {
+      this.renderGantt(content, sessions, revision, rangeStart, range);
+    } else {
+      content.createDiv({
         cls: 'inktrace-empty',
         text: '所选日期内没有写作记录。'
       });
-      this.host.scrollTop = this.overviewScroll;
+    }
+    if (previousTimeline) {
+      for (const animation of previousTimeline.getAnimations()) animation.cancel();
+      revealTimeline(stage, content, previousTimeline, timelineStyle === 'notes');
+      if (previousScroller) {
+        previousScroller.scrollLeft = previousLeft;
+        previousScroller.scrollTop = previousTop;
+      }
+    }
+    if (change === 'timeline-filter') animateSwitch(content);
+    if (change === 'timeline-filter' && rangeChanged) animateSwitch(statGrid);
+    this.host.scrollTop = this.overviewScroll;
+    if (motion && change === 'heatmap-style') {
+      const heatmap = this.heatmapPanel?.section.querySelector<HTMLElement>('.inktrace-heatmap-content');
+      if (heatmap) animateHeatmapSequence(heatmap, this.host);
+    }
+    if (previousSegments.length) slideSegmentIndicators(this.host, previousSegments);
+  }
+
+  renderNoteTimeline(container: HTMLElement, kind: NoteTimelineDate, rangeStart: number, rangeEnd: number) {
+    const notes: { file: TFile; timestamp: number }[] = [];
+    for (const file of this.plugin.app.vault.getMarkdownFiles()) {
+      if (this.plugin.isExcluded(file.path)) continue;
+      const timestamp = this.plugin.getNoteDates(file).timestamps[kind];
+      if (timestamp !== null && timestamp >= rangeStart && timestamp <= rangeEnd) notes.push({ file, timestamp });
+    }
+    notes.sort((a, b) => b.timestamp - a.timestamp || a.file.path.localeCompare(b.file.path));
+    if (!notes.length) {
+      container.createDiv({ cls: 'inktrace-empty', text: `所选范围内没有${kind === 'created' ? '创建' : '修改'}的笔记。` });
       return;
     }
 
-    this.renderGantt(timeline, sessions, revision, rangeStart, range);
-    this.host.scrollTop = this.overviewScroll;
+    container.createDiv({ cls: 'inktrace-note-timeline-summary', text: `${notes.length} 篇笔记 · 北京时间` });
+    const timeline = container.createDiv({ cls: 'inktrace-note-timeline', attr: { role: 'region', 'aria-label': '笔记时间轴' } });
+    let currentDay = '';
+    let list: HTMLOListElement | undefined;
+    for (const { file, timestamp } of notes) {
+      const date = formatDateTime(timestamp);
+      const day = date.slice(0, 10);
+      if (!list || day !== currentDay) {
+        currentDay = day;
+        const group = timeline.createEl('section', { cls: 'inktrace-note-timeline-day' });
+        group.createEl('h4').createEl('time', { text: day, attr: { datetime: day } });
+        list = group.createEl('ol', { attr: { role: 'list' } });
+      }
+      const item = list.createEl('li');
+      const button = item.createEl('button', {
+        cls: 'inktrace-note-timeline-entry',
+        attr: { type: 'button', 'data-note-path': file.path }
+      });
+      button.createSpan({ cls: 'inktrace-visually-hidden', text: `在新标签页打开 ${file.path} · ${date}` });
+      button.createEl('time', { text: date.slice(11, 19), attr: { datetime: new Date(timestamp).toISOString() } });
+      button.createSpan({ cls: 'inktrace-note-timeline-name', text: file.basename });
+      button.addEventListener('click', () => void this.openFile(file.path, true));
+    }
+    this.noteTimelineCleanup = bindNoteTimelinePreview(timeline, this.plugin.app, this.host);
   }
 
   renderVaultSummary(container: HTMLElement) {
@@ -626,7 +921,7 @@ class InkTraceTimeline {
     vault.createSpan({ text: '。' });
   }
 
-  renderHeatmap(container: HTMLElement) {
+  renderHeatmap(container: HTMLElement, change?: OverviewChange) {
     const activity = this.plugin.getHeatmapActivity();
     const today = beijingDayStart(Date.now()) + BEIJING_OFFSET_MS;
     const todayDate = new Date(today);
@@ -665,9 +960,11 @@ class InkTraceTimeline {
     const cacheKey = `${scrollKey}:${metric.name}:${start}:${end}:${years.join(',')}`;
     this.renderedHeatmapScrollKey = scrollKey;
     if (this.heatmapPanel?.key === cacheKey) {
-      container.appendChild(this.heatmapPanel.section);
-      this.heatmapPanel.calendar.updateActivity(activity);
-      this.restoreHeatmapScroll(this.heatmapPanel.calendar, allTime ? scrollPosition ?? 0 : scrollPosition);
+      const { section, calendar } = this.heatmapPanel;
+      container.appendChild(section);
+      calendar.updateActivity(activity);
+      this.restoreHeatmapScroll(calendar, allTime ? scrollPosition ?? 0 : scrollPosition);
+      if (change === 'heatmap-day') animateSwitch(section.querySelector<HTMLElement>('.inktrace-heatmap-detail'));
       return;
     }
     const section = container.createDiv({ cls: 'inktrace-heatmap' });
@@ -678,39 +975,49 @@ class InkTraceTimeline {
     const heading = section.createDiv({ cls: 'inktrace-heatmap-heading' });
     heading.createEl('h3', { text: '写作热力图' });
     const controls = heading.createDiv({ cls: 'inktrace-heatmap-controls' });
-    const metricControl = controls.createSpan({ cls: 'inktrace-range-control' });
-    const metricSelect = metricControl.createEl('select', { attr: { 'aria-label': '热力图统计指标' } });
-    setIcon(metricControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    const metricSelect = createTimelineSelect(controls, '热力图统计指标');
     for (const entry of metrics) metricSelect.createEl('option', { value: entry.name, text: entry.label }).selected = entry.name === metric.name;
-    metricSelect.addEventListener('change', () => this.plugin.setSharedHeatmapState({ metric: metricSelect.value }));
-    const periodControl = controls.createSpan({ cls: 'inktrace-range-control' });
-    const periodSelect = periodControl.createEl('select', { attr: { 'aria-label': '热力图日期范围' } });
-    setIcon(periodControl.createSpan({ cls: 'inktrace-range-chevron', attr: { 'aria-hidden': 'true' } }), 'chevron-down');
+    addDropdownIndicator(metricSelect);
+    metricSelect.addEventListener('change', (event) => {
+      const restoreFocus = restoreControlFocus(this.host, metricSelect, event.isTrusted);
+      this.plugin.setSharedHeatmapState({ metric: metricSelect.value });
+      restoreFocus();
+    });
+    const periodSelect = createTimelineSelect(controls, '热力图日期范围');
     periodSelect.createEl('option', { value: 'month', text: '当月' });
     for (const [value, days] of Object.entries(recentPeriods)) periodSelect.createEl('option', { value, text: `最近 ${days} 天` });
     periodSelect.createEl('option', { value: 'all', text: '全部时间' });
     for (const year of years) periodSelect.createEl('option', { value: String(year), text: `${year} 年` });
     periodSelect.value = this.heatmapPeriod;
-    periodSelect.addEventListener('change', () => this.plugin.setSharedHeatmapState({ period: periodSelect.value }));
-    const styles = controls.createDiv({ cls: 'inktrace-heatmap-styles', attr: { role: 'group', 'aria-label': '热力图样式' } });
+    addDropdownIndicator(periodSelect);
+    periodSelect.addEventListener('change', (event) => {
+      const restoreFocus = restoreControlFocus(this.host, periodSelect, event.isTrusted);
+      this.plugin.setSharedHeatmapState({ period: periodSelect.value });
+      restoreFocus();
+    });
+    const styles = controls.createDiv({ cls: 'inktrace-segmented-control inktrace-icon-segments', attr: { role: 'group', 'aria-label': '热力图样式' } });
     for (const value of Object.keys(HEATMAP_STYLES) as (keyof typeof HEATMAP_STYLES)[]) {
       const { label, icon } = HEATMAP_STYLES[value];
       const button = styles.createEl('button', {
-        attr: { type: 'button', 'aria-label': label, title: label, 'aria-pressed': String(value === style), 'data-style': value }
+        attr: { type: 'button', 'aria-label': label, 'data-inktrace-tooltip': label, 'aria-pressed': String(value === style) }
       });
       setIcon(button, icon);
-      button.addEventListener('click', async () => {
+      button.addEventListener('click', () => {
         if (this.plugin.settings.heatmapStyle === value) return;
+        const restoreFocus = restoreControlFocus(this.host, button);
         this.plugin.settings.heatmapStyle = value;
-        this.plugin.refreshOverviewViews();
-        this.heatmapPanel?.section.querySelector<HTMLButtonElement>(`.inktrace-heatmap-styles [data-style="${value}"]`)?.focus({ preventScroll: true });
-        await this.plugin.saveSettings();
+        this.plugin.refreshOverviewViews('heatmap-style');
+        restoreFocus();
+        void this.plugin.saveSettings();
       });
     }
+    addSegmentIndicator(styles);
+    const content = section.createDiv({ cls: 'inktrace-heatmap-content' });
     const calendar = allTime
-      ? this.renderHeatmapYears(section, activity, metric, years, firstActivity, today, scrollPosition)
-      : this.renderHeatmapCalendar(section, activity, metric, start, end, scrollPosition);
+      ? this.renderHeatmapYears(content, activity, metric, years, firstActivity, today, scrollPosition)
+      : this.renderHeatmapCalendar(content, activity, metric, start, end, scrollPosition);
     this.heatmapPanel = { key: cacheKey, section, calendar };
+    if (change === 'heatmap-filter') animateSwitch(content);
   }
 
   renderHeatmapYears(section: HTMLElement, activity: HeatmapActivity, metric: HeatmapMetric, years: number[], firstActivity: number, today: number, position?: ScrollPosition): HeatmapCalendar {
@@ -720,7 +1027,8 @@ class InkTraceTimeline {
       const openYear = (date?: string) => {
         this.plugin.setSharedHeatmapState({ day: date, period: String(year) });
       };
-      const heading = row.createEl('button', { cls: 'inktrace-heatmap-year-heading', attr: { type: 'button', 'aria-label': `查看 ${year} 年详情` } });
+      const label = `查看 ${year} 年详情`;
+      const heading = row.createEl('button', { cls: 'inktrace-heatmap-year-heading', attr: { type: 'button', 'aria-label': label, 'data-inktrace-tooltip': label } });
       heading.createSpan({ text: `${year} 年` });
       setIcon(heading.createSpan(), 'chevron-right');
       row.addEventListener('click', (event) => openYear((event.target as Element | null)?.closest<HeatmapCell>('.inktrace-heatmap-cell')?.dataset.date));
@@ -733,7 +1041,7 @@ class InkTraceTimeline {
       for (const calendar of calendars) calendar.updateActivity(next, maximum);
     };
     const layout: HeatmapCalendar = {
-      scroll, updateActivity, hideDetailTooltip: () => calendars.forEach((calendar) => calendar.hideDetailTooltip()),
+      scroll, updateActivity,
       resize: this.plugin.settings.heatmapFitWidth ? (width) => calendars.forEach((calendar) => calendar.resize?.(width - 4)) : undefined
     };
     updateActivity(activity);
@@ -744,7 +1052,8 @@ class InkTraceTimeline {
   renderHeatmapLegend(section: HTMLElement, rangeLabel: string) {
     const footer = section.createDiv({ cls: 'inktrace-heatmap-footer' });
     footer.createSpan({ cls: 'inktrace-heatmap-range', text: rangeLabel });
-    const legend = footer.createDiv({ cls: 'inktrace-heatmap-legend', attr: { 'aria-label': '颜色从浅到深表示活动量增加' } });
+    const label = '颜色从浅到深表示活动量增加';
+    const legend = footer.createDiv({ cls: 'inktrace-heatmap-legend', attr: { 'aria-label': label, 'data-inktrace-tooltip': label } });
     legend.createSpan({ text: '少' });
     for (let level = 0; level <= 4; level++) legend.createSpan({ cls: 'inktrace-heatmap-swatch', attr: { 'data-level': String(level) } });
     legend.createSpan({ text: '多' });
@@ -852,57 +1161,17 @@ class InkTraceTimeline {
         const column = columns.get(date);
         column?.setValue(ratio);
         if (cell.getAttribute('aria-label') !== label) {
-          if (column) column.title.textContent = label;
-          else cell.setAttribute('title', label);
           cell.setAttribute('aria-label', label);
+          setTooltipText(cell, label);
         }
       }
     };
     const eventCell = (event: Event) => (event.target as Element | null)?.closest<HeatmapCell>('.inktrace-heatmap-cell');
     if (annual) {
-      return { scroll, updateActivity: paintCells, hideDetailTooltip: () => {}, resize: bars?.resize };
+      return { scroll, updateActivity: paintCells, resize: bars?.resize };
     }
     this.renderHeatmapLegend(section, rangeLabel);
     const detail = section.createDiv({ cls: 'inktrace-heatmap-detail', attr: { 'aria-live': 'polite' } });
-    let detailTooltip: HTMLDivElement | null = null;
-    let detailTooltipTimer = 0;
-    const hideDetailTooltip = () => {
-      window.clearTimeout(detailTooltipTimer);
-      detailTooltip?.remove();
-      detailTooltip = null;
-    };
-    const showDetailTooltip = (target: HTMLElement) => {
-      const paths = target.dataset.notePaths || target.dataset.notePath;
-      if (!paths) return;
-      const heading = target.dataset.metricSummary ?? (target instanceof HTMLButtonElement ? '在新标签页打开' : '笔记路径');
-      window.clearTimeout(detailTooltipTimer);
-      detailTooltipTimer = window.setTimeout(() => {
-        hideDetailTooltip();
-        if (!target.isConnected) return;
-        const tooltip = detailTooltip = document.body.createDiv({
-          cls: 'inktrace-heatmap-tooltip',
-          attr: { role: 'tooltip' }
-        });
-        tooltip.createEl('strong', { text: heading, cls: 'inktrace-heatmap-tooltip-heading' });
-        tooltip.createEl('div', { text: paths, cls: 'inktrace-heatmap-tooltip-paths' });
-        const bounds = target.getBoundingClientRect();
-        tooltip.style.left = `${Math.max(8, Math.min(window.innerWidth - tooltip.offsetWidth - 8, bounds.left))}px`;
-        tooltip.style.top = `${Math.max(8, Math.min(window.innerHeight - tooltip.offsetHeight - 8, bounds.bottom + 6))}px`;
-      }, 500);
-    };
-    detail.addEventListener('pointerover', (event) => {
-      const target = (event.target as Element | null)?.closest<HTMLElement>('[data-note-paths], [data-note-path]');
-      if (target && !target.contains((event as PointerEvent).relatedTarget as Node | null)) showDetailTooltip(target);
-    });
-    detail.addEventListener('pointerout', (event) => {
-      const target = (event.target as Element | null)?.closest('[data-note-paths], [data-note-path]');
-      if (target && !target.contains((event as PointerEvent).relatedTarget as Node | null)) hideDetailTooltip();
-    });
-    detail.addEventListener('focusin', (event) => {
-      const target = (event.target as Element | null)?.closest<HTMLElement>('[data-note-paths], [data-note-path]');
-      if (target) showDetailTooltip(target);
-    });
-    detail.addEventListener('focusout', () => hideDetailTooltip());
     const metricNotes = (date: string, day: HeatmapDay, name: string) => {
       if (name === 'created') return [...day.created];
       if (name === 'edited') return [...day.edited];
@@ -916,7 +1185,7 @@ class InkTraceTimeline {
     };
     const showDay = (date?: string) => {
       if (!date) return;
-      hideDetailTooltip();
+      dismissWhiteTooltip(detail);
       const day = dayAt(date);
       const notes = metricNotes(date, day, metric.name);
       detail.empty();
@@ -938,8 +1207,8 @@ class InkTraceTimeline {
         const paths = metricNotes(date, day, name);
         if (!paths.length) continue;
         item.tabIndex = 0;
-        item.dataset.metricSummary = `${label} ${value}`;
         item.dataset.notePaths = paths.join('\n');
+        setTooltipText(item, `${label} ${value}\n${item.dataset.notePaths}`);
       }
       if (!notes.length) return;
       const list = detail.createDiv({ cls: 'inktrace-heatmap-note-list' });
@@ -947,7 +1216,7 @@ class InkTraceTimeline {
       for (const path of notes) {
         if (!isMarkdownFile(this.plugin.app.vault.getAbstractFileByPath(path))) {
           const note = list.createSpan({ text: noteName(path) });
-          note.dataset.notePath = path;
+          setTooltipText(note, `笔记路径\n${path}`);
           continue;
         }
         const button = list.createEl('button', {
@@ -956,12 +1225,20 @@ class InkTraceTimeline {
           attr: { type: 'button' }
         });
         button.createSpan({ cls: 'inktrace-visually-hidden', text: `，在新标签页打开 ${path}` });
-        button.dataset.notePath = path;
+        setTooltipText(button, `在新标签页打开\n${path}`);
         button.addEventListener('click', () => this.openFile(path, true));
       }
     };
     const updateActivity = (nextActivity: HeatmapActivity) => {
       paintCells(nextActivity);
+      const nextCell = this.heatmapSelectedDay ? cells.get(this.heatmapSelectedDay) : undefined;
+      if (nextCell !== selectedCell) {
+        selectedCell?.setAttribute('aria-pressed', 'false');
+        if (selectedCell) selectedCell.tabIndex = -1;
+        selectedCell = nextCell;
+        selectedCell?.setAttribute('aria-pressed', 'true');
+        if (selectedCell) selectedCell.tabIndex = 0;
+      }
       showDay(this.heatmapSelectedDay);
     };
     grid.addEventListener('mouseover', (event) => {
@@ -976,13 +1253,9 @@ class InkTraceTimeline {
     const selectDay = (cell: HeatmapCell) => {
       const date = cell.dataset.date;
       if (!date) return;
-      selectedCell?.setAttribute('aria-pressed', 'false');
-      if (selectedCell) selectedCell.tabIndex = -1;
+      const hadFocus = cell.ownerDocument.activeElement === cell;
       this.plugin.setSharedHeatmapState({ day: date });
-      selectedCell = cells.get(date);
-      selectedCell?.setAttribute('aria-pressed', 'true');
-      if (selectedCell) selectedCell.tabIndex = 0;
-      showDay(this.heatmapSelectedDay);
+      if (hadFocus) cell.focus({ preventScroll: true });
     };
     grid.addEventListener('click', (event) => {
       const cell = eventCell(event);
@@ -1011,7 +1284,7 @@ class InkTraceTimeline {
       }
     });
     updateActivity(activity);
-    const layout = { scroll, updateActivity, hideDetailTooltip, resize: this.plugin.settings.heatmapFitWidth ? bars?.resize : undefined };
+    const layout = { scroll, updateActivity, resize: this.plugin.settings.heatmapFitWidth ? bars?.resize : undefined };
     this.restoreHeatmapScroll(layout, scrollPosition);
     return layout;
   }
@@ -1044,7 +1317,9 @@ class InkTraceTimeline {
     const plot = chart.createDiv({ cls: 'inktrace-gantt-plot' });
     const grid = plot.createDiv({ cls: 'inktrace-gantt-grid' });
     scroll.style.position = 'relative';
-    const emptyViewport = scroll.createDiv({ cls: 'inktrace-gantt-empty-viewport', text: '当前视口暂无写作区段' });
+    const emptyViewport = scroll.createDiv({ cls: 'inktrace-gantt-empty-viewport' });
+    emptyViewport.createSpan({ text: '当前视口暂无写作区段' });
+    const emptyFitButton = emptyViewport.createEl('button', { text: '适应范围', attr: { type: 'button' } });
     emptyViewport.hidden = true;
     const offset = BEIJING_OFFSET_MS;
     const markers: SnapshotMarkers = new Map();
@@ -1104,6 +1379,10 @@ class InkTraceTimeline {
           cell.createSpan({ cls: 'inktrace-gantt-hover-label', text: label });
           cell.createSpan({ text: value });
         }
+        tooltip.createDiv({
+          cls: 'inktrace-gantt-hover-note inktrace-gantt-hover-action',
+          text: entry.classList.contains('has-snapshot') ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照'
+        });
       }, 340);
       entry.addEventListener('mouseenter', showHover);
       entry.addEventListener('mouseleave', hideHover);
@@ -1208,7 +1487,7 @@ class InkTraceTimeline {
           const major = (tick + offset) % DAY_MS === 0;
           let elements = ticks.get(tick);
           if (!elements) {
-            const label = axis.createSpan({ cls: major ? 'is-major' : '', attr: { title: date } });
+            const label = axis.createSpan({ cls: major ? 'is-major' : '', attr: { 'data-inktrace-tooltip': date } });
             label.style.left = left;
             const line = grid.createDiv({ cls: `inktrace-gantt-gridline${major ? ' is-major' : ''}` });
             line.style.left = left;
@@ -1283,12 +1562,12 @@ class InkTraceTimeline {
       emptyViewport.hidden = visible || !entries.length;
       if (!emptyViewport.hidden) {
         emptyViewport.style.left = `${scroll.scrollLeft + scroll.clientWidth / 2}px`;
-        emptyViewport.style.top = `${scroll.scrollTop + scroll.clientHeight / 2}px`;
+        emptyViewport.style.top = `${scroll.scrollTop + 36}px`;
       }
     };
     if (!entries.length) plot.createDiv({ cls: 'inktrace-live-empty', text: '该时段没有正文编辑记录。' });
     const controls = heading.createDiv({ cls: 'inktrace-gantt-controls' });
-    const zoomLabel = controls.createSpan({ cls: 'inktrace-zoom-label', attr: { title: '在图上按 Ctrl + 滚轮缩放' } });
+    const zoomLabel = controls.createSpan({ cls: 'inktrace-zoom-label', attr: { 'data-inktrace-tooltip': '在图上按 Ctrl + 滚轮缩放' } });
     const updateZoomLabel = () => { zoomLabel.textContent = `${Number(zoom.toFixed(2))}×`; };
     layout();
     updateViewportEmpty();
@@ -1396,11 +1675,11 @@ class InkTraceTimeline {
       targetZoom = clampZoom(nextZoom);
       const startZoom = zoom;
       const anchor = Math.max(0, Math.min(1, (scroll.scrollLeft + pointer - plotOffset()) / plot.clientWidth));
-      const duration = frameWindow.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220;
+      const duration = 220;
       const started = frameWindow.performance.now();
       chart.addClass('is-zooming');
       const animate = (now: number) => {
-        const progress = duration ? Math.min(1, (now - started) / duration) : 1;
+        const progress = prefersReducedMotion(scroll) ? 1 : Math.min(1, (now - started) / duration);
         const eased = 1 - Math.pow(1 - progress, 3);
         zoom = startZoom * Math.pow(targetZoom / startZoom, eased);
         layout();
@@ -1423,10 +1702,16 @@ class InkTraceTimeline {
       animationFrame = frameWindow.requestAnimationFrame(animate);
     };
     for (const [text, title, factor] of [['−', '缩小', 0.5], ['+', '放大', 2]] as const) {
-      const button = controls.createEl('button', { text, attr: { 'aria-label': title, title } });
+      const button = controls.createEl('button', { text, attr: { 'aria-label': title, 'data-inktrace-tooltip': title } });
       button.addEventListener('click', () => setZoom(targetZoom * factor, scroll.clientWidth / 2));
     }
-    controls.createEl('button', { text: '适应范围' }).addEventListener('click', () => setZoom(1, scroll.clientWidth / 2, 'fit'));
+    const fitRange = () => setZoom(1, scroll.clientWidth / 2, 'fit');
+    const fitButton = controls.createEl('button', { text: '适应范围' });
+    fitButton.addEventListener('click', fitRange);
+    emptyFitButton.addEventListener('click', () => {
+      fitButton.focus({ preventScroll: true });
+      fitRange();
+    });
     controls.createEl('button', { text: '默认视图' }).addEventListener('click', () => setZoom(defaultZoom(), scroll.clientWidth / 2, 'default'));
     scroll.addEventListener('wheel', (event) => {
       if (!event.ctrlKey || !event.deltaY) {
@@ -1468,7 +1753,7 @@ class InkTraceTimeline {
   }
 
   hideGanttHover() {
-    this.ganttHover?.remove();
+    closeWhiteTooltip(this.ganttHover);
     this.ganttHover = null;
   }
 
@@ -1476,9 +1761,8 @@ class InkTraceTimeline {
     if (this.plugin.snapshotModal) return;
     this.hideGanttHover();
     const document = anchor.ownerDocument;
-    const tooltip = this.ganttHover = document.body.createDiv({
-      cls: 'inktrace-gantt-hover', attr: { role: 'tooltip', 'data-inktrace-theme': this.plugin.settings.timelineTheme }
-    });
+    const tooltip = this.ganttHover = openWhiteTooltip(anchor, 'inktrace-gantt-hover');
+    tooltip.dataset.inktraceTheme = this.plugin.settings.timelineTheme;
     const bounds = boundary.getBoundingClientRect();
     const target = anchor.getBoundingClientRect();
     const left = Math.max(8, bounds.left);
@@ -1538,7 +1822,7 @@ class InkTraceTimeline {
       item.addEventListener('blur', hide);
       item.addEventListener('click', () => { this.notePath = path; this.render(); });
     }
-    legend.createDiv({ cls: 'inktrace-gantt-legend-hint', text: '淡色 无快照 · 鲜色 有快照' });
+    list.createSpan({ cls: 'inktrace-gantt-legend-hint', text: '淡色 无快照 · 鲜色 有快照' });
   }
 
   renderChronology(container: HTMLElement, sessions: WritingSession[], revision: number) {
@@ -1583,10 +1867,12 @@ class InkTraceTimeline {
         const end = formatDateTime(session.lastActivityAt || session.start);
         const instant = session.activeSeconds === 0 && session.editCount === 1;
         const ratio = maximum ? Math.min(1, Math.max(0, session.activeSeconds / maximum)) : 0;
+        const summary = `${start} 至 ${end} · ${formatSessionDuration(session)}`;
         const button = group.createEl('button', {
           cls: 'inktrace-duration-columns inktrace-duration-row',
-          attr: { 'aria-label': `${start} 至 ${end} · ${formatSessionDuration(session)} · 查看写作区段与文件快照` }
+          attr: { 'aria-label': `${summary} · 查看写作区段与文件快照`, 'data-inktrace-session-summary': summary }
         });
+        setTooltipText(button, `${summary}\n查看写作区段`);
         this.setSessionColor(button, session.filePath);
         button.style.setProperty('--inktrace-duration-strength', `${24 + ratio * 76}%`);
         button.createEl('time', { text: start.slice(11), attr: { datetime: session.start } });
@@ -1621,7 +1907,10 @@ class InkTraceTimeline {
         const hasSnapshot = snapshots && this.plugin.matchSnapshots(session, snapshots).length > 0;
         button.toggleClass('has-snapshot', !!hasSnapshot);
         if (button.matches('button')) {
-          button.title = hasSnapshot ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照';
+          const action = hasSnapshot ? '查看写作区段与文件快照' : '查看写作区段 · 暂无可匹配的快照';
+          const summary = button.dataset.inktraceSessionSummary;
+          setTooltipText(button, `${summary}\n${action}`);
+          button.setAttribute('aria-label', `${summary} · ${action}`);
         }
       }
     }
@@ -1704,6 +1993,7 @@ class InkTraceTimeline {
 
 class InkTraceSettingTab extends PluginSettingTab {
   declare plugin: InkTracePlugin;
+  declare textTooltips?: ReturnType<typeof bindTextTooltips>;
 
   constructor(app: App, plugin: InkTracePlugin) {
     super(app, plugin);
@@ -1712,8 +2002,11 @@ class InkTraceSettingTab extends PluginSettingTab {
 
   display() {
     const { containerEl } = this;
+    this.textTooltips?.dispose();
     containerEl.empty();
     containerEl.addClass('inktrace-settings');
+    this.textTooltips = bindTextTooltips(containerEl);
+    applyReducedMotion(containerEl, this.plugin.settings.reduceMotion);
     containerEl.createEl('h2', { text: 'InkTrace 设置' });
     const tracking = containerEl.createEl('section', { cls: 'inktrace-settings-group' });
     tracking.createEl('h3', { text: '写作追踪' });
@@ -1731,6 +2024,12 @@ class InkTraceSettingTab extends PluginSettingTab {
     summaryCopy.createSpan({ cls: 'inktrace-settings-summary-title', text: '笔记属性' });
     summaryCopy.createSpan({ cls: 'setting-item-description', text: '日期格式、标签迁移、YAML 属性与排序' });
     this.renderPropertySettings(properties.createDiv({ cls: 'inktrace-property-settings inktrace-settings-card' }));
+  }
+
+  hide() {
+    this.textTooltips?.dispose();
+    this.textTooltips = undefined;
+    super.hide();
   }
 
   renderTrackingSettings(containerEl: HTMLElement) {
@@ -1774,6 +2073,21 @@ class InkTraceSettingTab extends PluginSettingTab {
   }
 
   renderDisplaySettings(containerEl: HTMLElement) {
+    new Setting(containerEl)
+      .setName('减少动效')
+      .setDesc('让 InkTrace 的图表、按钮和下拉菜单直接切换，并跳过甘特图的平滑缩放。系统的减少动态效果偏好也会生效。')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.reduceMotion)
+        .onChange(async (value) => {
+          this.plugin.settings.reduceMotion = value;
+          applyReducedMotion(this.containerEl, value);
+          for (const view of this.plugin.timelineViews) applyReducedMotion(view.host, value);
+          applyReducedMotion(this.plugin.timelineModal?.modalEl, value);
+          applyReducedMotion(this.plugin.snapshotModal?.modalEl, value);
+          applyReducedMotion(this.plugin.statusItem, value);
+          await this.plugin.saveSettings();
+        }));
+
     new Setting(containerEl)
       .setName('显示空闲暂停进度')
       .setDesc('在 InkTrace 时间线顶部显示当前写作区段距离自动暂停的剩余时间。')
@@ -2069,13 +2383,25 @@ class InkTraceSettingTab extends PluginSettingTab {
         settings.propertyOrder = next;
         await saveAndRender();
       };
-      row.addButton((button) => button.setIcon('arrow-up').setTooltip('上移').setDisabled(index === 0).onClick(() => move(-1)));
-      row.addButton((button) => button.setIcon('arrow-down').setTooltip('下移').setDisabled(index === order.length - 1).onClick(() => move(1)));
-      if (extra) row.addButton((button) => button.setIcon('trash-2').setTooltip('停止自动添加').onClick(async () => {
-        settings.extraProperties = settings.extraProperties.filter((property) => property.name !== name);
-        settings.propertyOrder = order.filter((key) => key !== name);
-        await saveAndRender();
-      }));
+      row.addButton((button) => {
+        button.setIcon('arrow-up').setDisabled(index === 0).onClick(() => move(-1));
+        button.buttonEl.setAttribute('aria-label', '上移');
+        setTooltipText(button.buttonEl, '上移');
+      });
+      row.addButton((button) => {
+        button.setIcon('arrow-down').setDisabled(index === order.length - 1).onClick(() => move(1));
+        button.buttonEl.setAttribute('aria-label', '下移');
+        setTooltipText(button.buttonEl, '下移');
+      });
+      if (extra) row.addButton((button) => {
+        button.buttonEl.setAttribute('aria-label', '停止自动添加');
+        setTooltipText(button.buttonEl, '停止自动添加');
+        button.setIcon('trash-2').onClick(async () => {
+          settings.extraProperties = settings.extraProperties.filter((property) => property.name !== name);
+          settings.propertyOrder = order.filter((key) => key !== name);
+          await saveAndRender();
+        });
+      });
     }
     let newName = '';
     let newValue = '';
@@ -2107,7 +2433,7 @@ export default class InkTracePlugin extends Plugin {
   declare snapshotTimes: Map<string, { expires: number; result: Promise<SnapshotTime[] | null> }>;
   declare suppressedPaths: Set<string>;
   declare lastBodyByPath: Map<string, string>;
-  declare noteDates: WeakMap<TFile, NoteDates & { signature: string }>;
+  declare noteDates: WeakMap<TFile, CachedNoteDates>;
   declare heatmapFileDates: WeakMap<TFile, NoteDates>;
   declare summaryFileTags: WeakMap<TFile, string>;
   declare heatmapMetadataActivity: HeatmapActivity | null;
@@ -2138,6 +2464,8 @@ export default class InkTracePlugin extends Plugin {
     }
     if (!Object.hasOwn(TIMELINE_THEMES, this.settings.timelineTheme)) this.settings.timelineTheme = DEFAULT_SETTINGS.timelineTheme;
     if (!Object.hasOwn(HEATMAP_STYLES, this.settings.heatmapStyle)) this.settings.heatmapStyle = DEFAULT_SETTINGS.heatmapStyle;
+    if (!Object.hasOwn(TIMELINE_STYLES, this.settings.timelineStyle)) this.settings.timelineStyle = DEFAULT_SETTINGS.timelineStyle;
+    if (!Object.hasOwn(NOTE_TIMELINE_DATES, this.settings.noteTimelineDate)) this.settings.noteTimelineDate = DEFAULT_SETTINGS.noteTimelineDate;
     this.settings.heatmapFitWidth = this.settings.heatmapFitWidth !== false;
     for (const { key } of HEATMAP_TRANSPARENCY) {
       const value = this.settings[key];
@@ -2181,6 +2509,8 @@ export default class InkTracePlugin extends Plugin {
     if (Platform.isDesktop) {
       this.statusItem = this.addStatusBarItem();
       this.statusItem.addClass('inktrace-status');
+      this.register(bindTextTooltips(this.statusItem).dispose);
+      applyReducedMotion(this.statusItem, this.settings.reduceMotion);
       this.statusIcon = this.statusItem.createSpan({ cls: 'inktrace-status-icon' });
       setIcon(this.statusIcon, 'clock-3');
       this.statusProgress = this.statusItem.createSpan({
@@ -2204,7 +2534,10 @@ export default class InkTracePlugin extends Plugin {
     this.registerInterval(window.setInterval(() => this.updateCountdowns(), 1000));
 
     this.registerView(VIEW_TYPE_INKTRACE, (leaf) => new InkTraceView(leaf, this));
-    this.addRibbonIcon('clock-3', '打开 InkTrace 时间线', () => this.activateView());
+    const ribbon = this.addRibbonIcon('clock-3', '打开 InkTrace 时间线', () => this.activateView());
+    ribbon.addClass('inktrace-ribbon');
+    setTooltipText(ribbon, '打开 InkTrace 时间线');
+    this.register(bindTextTooltips(ribbon).dispose);
     this.addCommand({
       id: 'finish-writing',
       name: '结束所有当前写作区段',
@@ -2283,12 +2616,15 @@ export default class InkTracePlugin extends Plugin {
       if (isMarkdownFile(file)) {
         const tracksHeatmap = this.heatmapMetadataActivity && this.includesInHeatmap(file.path);
         const tracksSummary = this.summaryFileTags.has(file) && this.includesInVaultSummary(file.path);
-        if (tracksHeatmap || tracksSummary) {
-          const previousSummaryDate = this.noteDates.get(file)?.created;
+        const tracksNoteTimeline = this.settings.timelineStyle === 'notes' && this.timelineViews.size > 0 && !this.isExcluded(file.path);
+        if (tracksHeatmap || tracksSummary || tracksNoteTimeline) {
+          const previousDates = this.noteDates.get(file);
           const newDates = this.getNoteDates(file, cache?.frontmatter);
           const heatmapChanged = Boolean(tracksHeatmap && this.updateHeatmapMetadataForFile(file));
-          overviewChanged = heatmapChanged || (tracksSummary &&
-            (previousSummaryDate !== newDates.created || this.summaryFileTags.get(file) !== this.getSummaryTags(cache).join('\n')));
+          const kind = this.settings.noteTimelineDate;
+          const timelineChanged = tracksNoteTimeline && previousDates?.timestamps[kind] !== newDates.timestamps[kind];
+          overviewChanged = heatmapChanged || timelineChanged || (tracksSummary &&
+            (previousDates?.created !== newDates.created || this.summaryFileTags.get(file) !== this.getSummaryTags(cache).join('\n')));
         }
       }
       const completed = isNoteCompleted(cache?.frontmatter);
@@ -2855,7 +3191,10 @@ export default class InkTracePlugin extends Plugin {
     const visible = this.settings.showStatusCountdown && this.settings.trackingEnabled &&
       isMarkdownFile(file) && !this.isExcluded(file.path);
     statusItem.hidden = !visible;
-    if (!visible) return;
+    if (!visible) {
+      dismissWhiteTooltip(statusItem);
+      return;
+    }
     const session = this.openSessions.get(file.path);
     const remaining = session ? this.getRemainingTime(session) : 0;
     statusItem.toggleClass('is-writing', remaining > 0);
@@ -2871,7 +3210,10 @@ export default class InkTracePlugin extends Plugin {
     statusProgress.setAttribute('aria-valuetext', formatCountdown(remaining));
     const description = remaining > 0 ? `写作 · ${formatCountdown(remaining)} 后暂停` : '写作已暂停';
     statusText.textContent = progress ? formatCountdown(remaining) : description;
-    statusItem.title = `${file.basename} · ${description}${remaining > 0 ? ' · 点击结束本次写作' : ''}`;
+    const tooltip = `${file.basename} · ${description}${remaining > 0 ? ' · 点击结束本次写作' : ''}`;
+    setTooltipText(statusItem, tooltip);
+    if (remaining > 0) statusItem.setAttribute('aria-label', tooltip);
+    else statusItem.removeAttribute('aria-label');
   }
 
   updateCountdowns() {
@@ -3130,11 +3472,18 @@ export default class InkTracePlugin extends Plugin {
     const firstValidDate = (values: unknown[]) => {
       for (const value of values) {
         const date = parseStoredDate(value, this.settings, { allowWeekdayMismatch: true });
-        if (date) return date.format('YYYY-MM-DD');
+        if (date) return date;
       }
       return null;
     };
-    const result = { signature, created: firstValidDate(createdValues), modified: firstValidDate(modifiedValues) };
+    const created = firstValidDate(createdValues);
+    const modified = firstValidDate(modifiedValues);
+    const result: CachedNoteDates = {
+      signature,
+      created: created?.format('YYYY-MM-DD') ?? null,
+      modified: modified?.format('YYYY-MM-DD') ?? null,
+      timestamps: { created: created?.valueOf() ?? null, modified: modified?.valueOf() ?? null }
+    };
     this.noteDates.set(file, result);
     return result;
   }
@@ -3326,8 +3675,8 @@ export default class InkTracePlugin extends Plugin {
     }, 250);
   }
 
-  refreshOverviewViews() {
-    for (const view of this.timelineViews) if (!view.notePath) view.render();
+  refreshOverviewViews(change?: OverviewChange) {
+    for (const view of this.timelineViews) if (!view.notePath) view.render(false, change);
   }
 
   setSharedHeatmapState(state: { period?: string; metric?: string; day?: string }) {
@@ -3336,7 +3685,7 @@ export default class InkTracePlugin extends Plugin {
     }
     if (state.metric !== undefined) this.heatmapMetric = state.metric;
     if (state.day !== undefined) this.heatmapSelectedDay = state.day;
-    this.refreshOverviewViews();
+    this.refreshOverviewViews(state.period !== undefined || state.metric !== undefined ? 'heatmap-filter' : 'heatmap-day');
     void this.saveSettings();
   }
 

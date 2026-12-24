@@ -1,7 +1,7 @@
 {
   "id": "inktrace",
   "name": "InkTrace",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "minAppVersion": "1.5.0",
   "description": "记录 Obsidian 笔记的实际写作区段、累计写作时间，并用时间线查看写作活动。",
   "author": "Lhbacxc",

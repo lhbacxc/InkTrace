@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>滑动选中底板</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    font: 16px/1.6 system-ui, "Microsoft YaHei UI", sans-serif;
+    --surface: light-dark(#fff, #20242b);
+    --canvas: light-dark(#f3f5f8, #17191f);
+    --ink: light-dark(#162234, #edf2fb);
+    --muted: light-dark(#526075, #b6c2d4);
+    --border: light-dark(#cdd5e1, #465161);
+    --accent: light-dark(#224e9c, #b4ccff);
+    --selection: light-dark(#dce9ff, #283e62);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: var(--canvas); }
+  main { width: min(1040px, calc(100% - 32px)); margin: clamp(28px, 6vw, 72px) auto; }
+  h1 { margin: 0; font-size: clamp(2rem, 5vw, 3rem); line-height: 1.15; }
+  h2 { margin: 0 0 12px; font-size: 1.12rem; }
+  p { color: var(--muted); }
+  .examples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 14px; margin: 24px 0; }
+  .card, details { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+  .demo-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  label { display: grid; gap: 4px; color: var(--muted); font-size: .88rem; }
+  #result { min-height: 1.6em; margin: 16px 0 0; color: var(--accent); font-size: .88rem; }
+  details { margin-block: 10px; }
+  summary { cursor: pointer; font-weight: 600; }
+  pre { margin: 10px 0 0; padding: 12px; overflow: auto; max-height: 420px; background: var(--canvas); border-radius: 7px; font: 13px/1.55 ui-monospace, Consolas, monospace; }
+</style>
+<style id="component-css">
+  .segments {
+    position: relative;
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    border: 1px solid var(--border, #cdd5e1);
+    border-radius: 9px;
+  }
+
+  .segments button {
+    position: relative;
+    padding: 6px 10px;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    font: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .segments button[aria-pressed="true"] { color: var(--accent, #224e9c); }
+
+  .slide {
+    position: absolute;
+    top: 0;
+    left: 0;
+    background: var(--selection, #dce9ff);
+    border-radius: 6px;
+    pointer-events: none;
+  }
+
+  .sliding-select {
+    max-width: 100%;
+    padding: 6px 10px;
+    font: inherit;
+    color: inherit;
+    border: 1px solid var(--border, #cdd5e1);
+    border-radius: 8px;
+    background: var(--surface, #fff);
+  }
+
+  @supports (appearance: base-select) and selector(::picker(select)) {
+    .sliding-select, .sliding-select::picker(select) { appearance: base-select; }
+    .sliding-select::picker(select) {
+      margin-block: 4px;
+      padding: 3px;
+      border: 1px solid var(--border, #cdd5e1);
+      border-radius: 8px;
+      background: var(--surface, #fff);
+      color: var(--ink, #162234);
+    }
+    .picker-list { position: relative; isolation: isolate; }
+    .picker-list option { padding: 5px 10px; }
+    .picker-list:not(.highlighted) option:checked { background: var(--selection, #dce9ff); }
+    .picker-list.highlighted option { background: transparent; }
+    .picker-list .slide { z-index: -1; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>滑动选中底板</h1>
+  <p>点击分段按钮看底板横向滑动。展开下拉菜单，移动鼠标或用方向键浏览选项，按 Enter 确认。</p>
+  <div class="examples">
+    <section class="card">
+      <h2>分段按钮</h2>
+      <div class="demo-row" id="segment-example">
+        <div class="segments" role="group" aria-label="写作时间线视图">
+          <button type="button" aria-pressed="true">甘特图</button>
+          <button type="button" aria-pressed="false">时间轴</button>
+        </div>
+        <div class="segments" role="group" aria-label="热力图样式">
+          <button type="button" aria-pressed="true">平面</button>
+          <button type="button" aria-pressed="false">实色立体</button>
+          <button type="button" aria-pressed="false">斜纹立体</button>
+        </div>
+      </div>
+    </section>
+    <section class="card">
+      <h2>下拉菜单</h2>
+      <div class="demo-row" id="select-example">
+        <label>统计指标
+          <select class="sliding-select">
+            <option value="active">活跃笔记</option>
+            <option value="created">新增笔记</option>
+            <option value="edited">编辑笔记</option>
+            <option value="time">写作时长</option>
+            <option value="sessions">写作区段</option>
+          </select>
+        </label>
+        <label>日期范围
+          <select class="sliding-select">
+            <option value="month">当月</option>
+            <option value="30" selected>最近 30 天</option>
+            <option value="90">最近 90 天</option>
+            <option value="365">最近 365 天</option>
+            <option value="all">全部时间</option>
+          </select>
+        </label>
+      </div>
+      <p id="result" role="status"></p>
+    </section>
+  </div>
+  <h2>复用代码</h2>
+  <p>复制 HTML、CSS 和 JavaScript 到页面，把脚本放在控件后面。260 ms 的缓动参数同时作用于横向和纵向底板。系统开启减少动态效果时，底板直接到位。浏览器不支持自定义下拉面板时，保留原生菜单。</p>
+  <details open><summary>HTML</summary><pre><code id="source-html"></code></pre></details>
+  <details><summary>CSS</summary><pre><code id="source-css"></code></pre></details>
+  <details><summary>JavaScript</summary><pre><code id="source-js"></code></pre></details>
+</main>
+
+<script>
+  const sample = id => [...document.getElementById(id).children].map(element => element.outerHTML).join('\n');
+  document.getElementById('source-html').textContent = sample('segment-example') + '\n\n' + sample('select-example');
+</script>
+<script id="component-js">
+  (() => {
+    const timing = { duration: 260, easing: 'cubic-bezier(.24,.75,.34,1.12)' };
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+
+    function createSlider(container) {
+      const plate = document.createElement('span');
+      plate.className = 'slide';
+      plate.setAttribute('aria-hidden', 'true');
+      container.prepend(plate);
+      let animation;
+
+      return {
+        move(target, animate = true) {
+          // Read the current frame before canceling, so rapid changes start here.
+          const from = plate.getBoundingClientRect();
+          const row = target.getBoundingClientRect();
+          const area = container.getBoundingClientRect();
+          animation?.cancel();
+          plate.style.left = (row.left - area.left - container.clientLeft) + 'px';
+          plate.style.top = (row.top - area.top - container.clientTop) + 'px';
+          plate.style.width = row.width + 'px';
+          plate.style.height = row.height + 'px';
+          if (animate && from.width && !reduced.matches) {
+            animation = plate.animate([
+              { translate: (from.left - row.left) + 'px ' + (from.top - row.top) + 'px', width: from.width + 'px', height: from.height + 'px' },
+              { translate: '0 0', width: row.width + 'px', height: row.height + 'px' }
+            ], timing);
+          }
+        },
+        reset() {
+          animation?.cancel();
+          plate.style.width = '0';
+          plate.style.height = '0';
+        }
+      };
+    }
+
+    document.querySelectorAll('.segments').forEach(group => {
+      const buttons = [...group.querySelectorAll('button')];
+      let selected = buttons.find(button => button.getAttribute('aria-pressed') === 'true');
+      const slider = createSlider(group);
+      if (selected) slider.move(selected, false);
+      group.addEventListener('click', event => {
+        const button = event.target.closest('button');
+        if (!buttons.includes(button) || button === selected) return;
+        selected?.setAttribute('aria-pressed', 'false');
+        button.setAttribute('aria-pressed', 'true');
+        selected = button;
+        slider.move(button);
+      });
+      const resize = new ResizeObserver(() => { if (selected) slider.move(selected, false); });
+      resize.observe(group);
+    });
+
+    if (CSS.supports('appearance', 'base-select') && CSS.supports('selector(::picker(select))')) {
+      document.querySelectorAll('.sliding-select').forEach(select => {
+        const value = select.value;
+        const list = document.createElement('div');
+        list.className = 'picker-list';
+        list.append(...select.options);
+        select.append(list);
+        select.value = value;
+
+        const slider = createSlider(list);
+        let active;
+        function highlight(event) {
+          const option = event.target.closest('option:not(:disabled)');
+          if (!option || option === active || !select.matches(':open')) return;
+          list.classList.add('highlighted');
+          slider.move(option, Boolean(active));
+          active = option;
+        }
+        list.addEventListener('focusin', highlight);
+        list.addEventListener('pointermove', highlight);
+        list.addEventListener('focusout', event => {
+          if (list.contains(event.relatedTarget)) return;
+          active = undefined;
+          slider.reset();
+          list.classList.remove('highlighted');
+        });
+      });
+    }
+  })();
+</script>
+<script>
+  document.getElementById('source-css').textContent = document.getElementById('component-css').textContent.trim();
+  document.getElementById('source-js').textContent = document.getElementById('component-js').textContent.trim();
+  const selects = [...document.querySelectorAll('.sliding-select')];
+  const update = () => {
+    document.getElementById('result').textContent = selects.map(select => select.selectedOptions[0].textContent).join(' · ');
+  };
+  selects.forEach(select => select.addEventListener('change', update));
+  update();
+</script>
+</body>
+</html>
